@@ -1,0 +1,282 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user workspace metadata keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Account email address."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the user."
+        },
+        "seededDefaultBuckets": {
+          "type": "boolean",
+          "description": "Whether the 5 default buckets have been initialized."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "email", "displayName", "seededDefaultBuckets", "createdAt", "updatedAt"]
+    },
+    "StorageBucket": {
+      "title": "StorageBucket",
+      "description": "Private logical bucket metadata owned strictly by a single user.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9][a-z0-9\\-]{1,61}[a-z0-9]$",
+          "description": "Bucket slug name (e.g. bucket-akademik, bucket-dosen)."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Short description for this bucket."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["akademik", "dosen", "materi", "administrasi", "arsip", "kustom"],
+          "description": "Bucket category."
+        },
+        "storageClass": {
+          "type": "string",
+          "enum": ["STANDARD", "NEARLINE", "COLDLINE"],
+          "description": "Storage retention tier."
+        },
+        "region": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "description": "Cloud region label."
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Indicates one of the 5 default buckets."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["name", "description", "category", "storageClass", "region", "isDefault", "ownerId", "createdAt", "updatedAt"]
+    },
+    "StorageFolder": {
+      "title": "StorageFolder",
+      "description": "Hierarchical folder inside a user's private bucket.",
+      "type": "object",
+      "properties": {
+        "bucketId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent bucket document ID."
+        },
+        "parentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^([a-zA-Z0-9_\\-]+|root)$",
+          "description": "Parent folder ID or 'root'."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[^/\\\\]+$",
+          "description": "Folder display name."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Logical folder path inside the bucket."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["bucketId", "parentId", "name", "path", "ownerId", "createdAt", "updatedAt"]
+    },
+    "StorageFile": {
+      "title": "StorageFile",
+      "description": "Private file metadata stored in Firestore, pointing to Firebase Storage object.",
+      "type": "object",
+      "properties": {
+        "bucketId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent bucket document ID."
+        },
+        "bucketName": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9][a-z0-9\\-]{1,61}[a-z0-9]$",
+          "description": "Parent bucket slug name."
+        },
+        "folderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^([a-zA-Z0-9_\\-]+|root)$",
+          "description": "Containing folder ID or 'root'."
+        },
+        "folderPath": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Logical folder path."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Original uploaded file name."
+        },
+        "nameLower": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Lowercase filename for search."
+        },
+        "extension": {
+          "type": "string",
+          "enum": ["pdf", "docx", "xlsx", "jpg"],
+          "description": "Allowed document/image extension."
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "description": "Validated MIME type."
+        },
+        "sizeBytes": {
+          "type": "number",
+          "description": "File size in bytes."
+        },
+        "storagePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Object path inside Firebase Storage."
+        },
+        "storageBucket": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Storage bucket name."
+        },
+        "storageProvider": {
+          "type": "string",
+          "enum": ["firebase-storage"],
+          "description": "Storage driver identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "uploaderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of uploader."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "bucketId",
+        "bucketName",
+        "folderId",
+        "folderPath",
+        "name",
+        "nameLower",
+        "extension",
+        "mimeType",
+        "sizeBytes",
+        "storagePath",
+        "storageBucket",
+        "storageProvider",
+        "ownerId",
+        "uploaderName",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private workspace initialization state per authenticated account."
+    },
+    "/buckets/{bucketId}": {
+      "schema": { "$ref": "#/entities/StorageBucket" },
+      "description": "Strictly private storage buckets per user account."
+    },
+    "/buckets/{bucketId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/StorageFolder" },
+      "description": "Private folders inside a user's storage bucket."
+    },
+    "/buckets/{bucketId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/StorageFile" },
+      "description": "Private file metadata records pointing to Firebase Storage."
+    }
+  }
+}

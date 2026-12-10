@@ -1,0 +1,490 @@
+import type { User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Timestamp,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  DEFAULT_INSTITUTION_BUCKETS,
+  type AllowedExtension,
+  type BucketCategory,
+  type StorageBucket,
+  type StorageClassType,
+  type StorageFile,
+  type StorageFolder,
+  type UserProfile,
+} from '../types/storage';
+import { deleteStorageObject, deleteStoragePrefix } from './storageApi';
+
+function toMillis(ts: unknown): number {
+  if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as Timestamp).toMillis === 'function') {
+    return (ts as Timestamp).toMillis();
+  }
+  return Date.now();
+}
+
+export function buildBucketDocId(uid: string, slug: string): string {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 14);
+  const safeSlug = slug.replace(/[^a-z0-9-]/g, '-').slice(0, 63);
+  return `${safeUid}-${safeSlug}`.slice(0, 120);
+}
+
+export async function ensureUserWorkspace(user: User): Promise<UserProfile> {
+  const userPath = `users/${user.uid}`;
+  const cleanEmail = (user.email || `${user.uid}@firebase.local`).trim().slice(0, 160);
+  const cleanName = (user.displayName || cleanEmail.split('@')[0] || 'Pengguna').trim().slice(0, 120);
+
+  try {
+    const userRef = doc(db, 'users', user.uid);
+    const snap = await getDoc(userRef);
+    const data = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+    const alreadySeeded = Boolean(data?.seededDefaultBuckets);
+
+    const hasLegacyFields = Boolean(
+      data && ('role' in data || 'status' in data || 'department' in data || 'identityNumber' in data)
+    );
+
+    if (!snap.exists() || !alreadySeeded || hasLegacyFields) {
+      const batch = writeBatch(db);
+      if (!snap.exists()) {
+        batch.set(userRef, {
+          uid: user.uid,
+          email: cleanEmail,
+          displayName: cleanName,
+          seededDefaultBuckets: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(userRef, {
+          uid: user.uid,
+          email: String(data?.email || cleanEmail),
+          displayName: String(data?.displayName || cleanName),
+          seededDefaultBuckets: true,
+          createdAt: data?.createdAt || serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (!alreadySeeded) {
+        for (const tmpl of DEFAULT_INSTITUTION_BUCKETS) {
+          const bucketId = buildBucketDocId(user.uid, tmpl.name);
+          batch.set(doc(db, 'buckets', bucketId), {
+            name: tmpl.name,
+            description: tmpl.description,
+            category: tmpl.category,
+            storageClass: tmpl.storageClass,
+            region: 'asia-southeast2',
+            isDefault: true,
+            ownerId: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      await batch.commit();
+      return {
+        uid: user.uid,
+        email: String(data?.email || cleanEmail),
+        displayName: String(data?.displayName || cleanName),
+        seededDefaultBuckets: true,
+        createdAtMs: data ? toMillis(data.createdAt) : Date.now(),
+        updatedAtMs: Date.now(),
+      };
+    }
+
+    return {
+      uid: String(data?.uid || user.uid),
+      email: String(data?.email || cleanEmail),
+      displayName: String(data?.displayName || cleanName),
+      seededDefaultBuckets: true,
+      createdAtMs: toMillis(data?.createdAt),
+      updatedAtMs: toMillis(data?.updatedAt),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, userPath);
+  }
+}
+
+export async function updateOwnDisplayName(params: {
+  uid: string;
+  displayName: string;
+}): Promise<void> {
+  const userPath = `users/${params.uid}`;
+  try {
+    await updateDoc(doc(db, 'users', params.uid), {
+      displayName: params.displayName.trim().slice(0, 120) || 'Pengguna',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, userPath);
+  }
+}
+
+export async function restoreMissingDefaultBuckets(
+  uid: string,
+  existingBuckets: StorageBucket[]
+): Promise<number> {
+  const existingNames = new Set(existingBuckets.map((b) => b.name));
+  const missing = DEFAULT_INSTITUTION_BUCKETS.filter((t) => !existingNames.has(t.name));
+  if (missing.length === 0) return 0;
+
+  try {
+    const batch = writeBatch(db);
+    for (const tmpl of missing) {
+      const bucketId = buildBucketDocId(uid, tmpl.name);
+      batch.set(doc(db, 'buckets', bucketId), {
+        name: tmpl.name,
+        description: tmpl.description,
+        category: tmpl.category,
+        storageClass: tmpl.storageClass,
+        region: 'asia-southeast2',
+        isDefault: true,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return missing.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'buckets');
+  }
+}
+
+export async function listUserBuckets(uid: string): Promise<StorageBucket[]> {
+  try {
+    const q = query(collection(db, 'buckets'), where('ownerId', '==', uid), limit(50));
+    const snap = await getDocs(q);
+    const items: StorageBucket[] = snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        name: String(data.name),
+        description: String(data.description || ''),
+        category: (data.category as BucketCategory) || 'kustom',
+        storageClass: (data.storageClass as StorageClassType) || 'STANDARD',
+        region: String(data.region || 'asia-southeast2'),
+        isDefault: Boolean(data.isDefault),
+        ownerId: String(data.ownerId),
+        createdAtMs: toMillis(data.createdAt),
+        updatedAtMs: toMillis(data.updatedAt),
+      };
+    });
+
+    const defaultOrder = new Map(
+      DEFAULT_INSTITUTION_BUCKETS.map((b, idx) => [b.name, idx])
+    );
+    items.sort((a, b) => {
+      const oa = defaultOrder.get(a.name);
+      const ob = defaultOrder.get(b.name);
+      if (oa !== undefined && ob !== undefined) return oa - ob;
+      if (oa !== undefined) return -1;
+      if (ob !== undefined) return 1;
+      return a.name.localeCompare(b.name);
+    });
+    return items;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'buckets');
+  }
+}
+
+export async function createBucket(params: {
+  uid: string;
+  name: string;
+  description: string;
+  category: BucketCategory;
+  storageClass: StorageClassType;
+  region: string;
+}): Promise<StorageBucket> {
+  const bucketId = buildBucketDocId(params.uid, params.name);
+  const path = `buckets/${bucketId}`;
+  try {
+    const ref = doc(db, 'buckets', bucketId);
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      throw new Error(`Bucket "${params.name}" sudah tersedia.`);
+    }
+
+    await setDoc(ref, {
+      name: params.name,
+      description: params.description.slice(0, 300),
+      category: params.category,
+      storageClass: params.storageClass,
+      region: params.region.slice(0, 40),
+      isDefault: false,
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      id: bucketId,
+      name: params.name,
+      description: params.description.slice(0, 300),
+      category: params.category,
+      storageClass: params.storageClass,
+      region: params.region.slice(0, 40),
+      isDefault: false,
+      ownerId: params.uid,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('sudah tersedia')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function listBucketFolders(uid: string, bucketId: string): Promise<StorageFolder[]> {
+  const path = `buckets/${bucketId}/folders`;
+  try {
+    const q = query(collection(db, 'buckets', bucketId, 'folders'), where('ownerId', '==', uid), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          bucketId: String(data.bucketId),
+          parentId: String(data.parentId),
+          name: String(data.name),
+          path: String(data.path),
+          ownerId: String(data.ownerId),
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listBucketFiles(uid: string, bucketId: string): Promise<StorageFile[]> {
+  const path = `buckets/${bucketId}/files`;
+  try {
+    const q = query(collection(db, 'buckets', bucketId, 'files'), where('ownerId', '==', uid), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          bucketId: String(data.bucketId),
+          bucketName: String(data.bucketName),
+          folderId: String(data.folderId),
+          folderPath: String(data.folderPath || ''),
+          name: String(data.name),
+          nameLower: String(data.nameLower),
+          extension: data.extension as AllowedExtension,
+          mimeType: String(data.mimeType),
+          sizeBytes: Number(data.sizeBytes || 0),
+          storagePath: String(data.storagePath || data.gcsObjectKey || ''),
+          storageBucket: String(data.storageBucket || data.gcsBucket || ''),
+          storageProvider: 'firebase-storage' as const,
+          ownerId: String(data.ownerId),
+          uploaderName: String(data.uploaderName || 'Pengguna'),
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      })
+      .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createFolder(params: {
+  uid: string;
+  bucketId: string;
+  parentId: string;
+  parentPath: string;
+  name: string;
+}): Promise<StorageFolder> {
+  const folderId = crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+  const fullPath = params.parentPath ? `${params.parentPath}/${params.name}` : params.name;
+  const docPath = `buckets/${params.bucketId}/folders/${folderId}`;
+
+  try {
+    await setDoc(doc(db, 'buckets', params.bucketId, 'folders', folderId), {
+      bucketId: params.bucketId,
+      parentId: params.parentId,
+      name: params.name.slice(0, 100),
+      path: fullPath.slice(0, 500),
+      ownerId: params.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      id: folderId,
+      bucketId: params.bucketId,
+      parentId: params.parentId,
+      name: params.name.slice(0, 100),
+      path: fullPath.slice(0, 500),
+      ownerId: params.uid,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, docPath);
+  }
+}
+
+export async function createFileMetadata(params: {
+  uid: string;
+  uploaderName: string;
+  bucketId: string;
+  bucketName: string;
+  folderId: string;
+  folderPath: string;
+  name: string;
+  extension: AllowedExtension;
+  mimeType: string;
+  sizeBytes: number;
+  storagePath: string;
+  storageBucket: string;
+}): Promise<StorageFile> {
+  const fileId = crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+  const docPath = `buckets/${params.bucketId}/files/${fileId}`;
+
+  try {
+    await setDoc(doc(db, 'buckets', params.bucketId, 'files', fileId), {
+      bucketId: params.bucketId,
+      bucketName: params.bucketName,
+      folderId: params.folderId,
+      folderPath: params.folderPath.slice(0, 500),
+      name: params.name.slice(0, 200),
+      nameLower: params.name.toLowerCase().slice(0, 200),
+      extension: params.extension,
+      mimeType: params.mimeType.slice(0, 120),
+      sizeBytes: params.sizeBytes,
+      storagePath: params.storagePath.slice(0, 600),
+      storageBucket: params.storageBucket.slice(0, 128),
+      storageProvider: 'firebase-storage',
+      ownerId: params.uid,
+      uploaderName: params.uploaderName.slice(0, 120),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      id: fileId,
+      bucketId: params.bucketId,
+      bucketName: params.bucketName,
+      folderId: params.folderId,
+      folderPath: params.folderPath.slice(0, 500),
+      name: params.name.slice(0, 200),
+      nameLower: params.name.toLowerCase().slice(0, 200),
+      extension: params.extension,
+      mimeType: params.mimeType.slice(0, 120),
+      sizeBytes: params.sizeBytes,
+      storagePath: params.storagePath.slice(0, 600),
+      storageBucket: params.storageBucket.slice(0, 128),
+      storageProvider: 'firebase-storage',
+      ownerId: params.uid,
+      uploaderName: params.uploaderName.slice(0, 120),
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, docPath);
+  }
+}
+
+export async function deleteSingleFile(file: StorageFile): Promise<void> {
+  await deleteStorageObject(file.storagePath);
+
+  const docPath = `buckets/${file.bucketId}/files/${file.id}`;
+  try {
+    await deleteDoc(doc(db, 'buckets', file.bucketId, 'files', file.id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+export async function deleteFolderCascade(params: {
+  uid: string;
+  bucket: StorageBucket;
+  folder: StorageFolder;
+  allFolders: StorageFolder[];
+  allFiles: StorageFile[];
+}): Promise<void> {
+  const targetFolderIds = new Set<string>([params.folder.id]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const f of params.allFolders) {
+      if (!targetFolderIds.has(f.id) && targetFolderIds.has(f.parentId)) {
+        targetFolderIds.add(f.id);
+        added = true;
+      }
+    }
+  }
+
+  const filesToDelete = params.allFiles.filter((file) => targetFolderIds.has(file.folderId));
+  for (const file of filesToDelete) {
+    await deleteStorageObject(file.storagePath);
+  }
+
+  await deleteStoragePrefix(`vault/${params.uid}/${params.bucket.name}/${params.folder.path}`);
+
+  try {
+    const batch = writeBatch(db);
+    for (const file of filesToDelete) {
+      batch.delete(doc(db, 'buckets', params.bucket.id, 'files', file.id));
+    }
+    for (const fid of targetFolderIds) {
+      batch.delete(doc(db, 'buckets', params.bucket.id, 'folders', fid));
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `buckets/${params.bucket.id}/folders/${params.folder.id}`);
+  }
+}
+
+export async function deleteBucketCascade(uid: string, bucket: StorageBucket): Promise<void> {
+  const folders = await listBucketFolders(uid, bucket.id);
+  const files = await listBucketFiles(uid, bucket.id);
+
+  for (const file of files) {
+    await deleteStorageObject(file.storagePath);
+  }
+
+  await deleteStoragePrefix(`vault/${uid}/${bucket.name}`);
+
+  try {
+    const allRefs = [
+      ...files.map((f) => doc(db, 'buckets', bucket.id, 'files', f.id)),
+      ...folders.map((fld) => doc(db, 'buckets', bucket.id, 'folders', fld.id)),
+    ];
+
+    for (let i = 0; i < allRefs.length; i += 400) {
+      const chunk = allRefs.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const ref of chunk) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+
+    await deleteDoc(doc(db, 'buckets', bucket.id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `buckets/${bucket.id}`);
+  }
+}

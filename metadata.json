@@ -1,0 +1,6 @@
+{
+  "name": "Cloud Bucket Storage",
+  "description": "Platform manajemen penyimpanan cloud institusi pendidikan berbasis Google Cloud Storage dan Firebase Firestore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

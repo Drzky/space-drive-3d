@@ -1,0 +1,231 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidFolderRef(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^([a-zA-Z0-9_\\-]+|root)$');
+    }
+
+    function isValidBucketSlug(name) {
+      return name is string && name.size() >= 3 && name.size() <= 63 && name.matches('^[a-z0-9][a-z0-9\\-]{1,61}[a-z0-9]$');
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'seededDefaultBuckets', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'seededDefaultBuckets', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.seededDefaultBuckets is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBucket(data) {
+      return data.keys().hasAll(['name', 'description', 'category', 'storageClass', 'region', 'isDefault', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'description', 'category', 'storageClass', 'region', 'isDefault', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidBucketSlug(data.name)
+        && data.description is string && data.description.size() <= 300
+        && data.category in ['akademik', 'dosen', 'materi', 'administrasi', 'arsip', 'kustom']
+        && data.storageClass in ['STANDARD', 'NEARLINE', 'COLDLINE']
+        && data.region is string && data.region.size() >= 2 && data.region.size() <= 40
+        && data.isDefault is bool
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFolder(data, bucketId) {
+      return data.keys().hasAll(['bucketId', 'parentId', 'name', 'path', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['bucketId', 'parentId', 'name', 'path', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.bucketId)
+        && data.bucketId == bucketId
+        && isValidFolderRef(data.parentId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100 && data.name.matches('^[^/\\\\]+$')
+        && data.path is string && data.path.size() >= 1 && data.path.size() <= 500
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFile(data, bucketId) {
+      return data.keys().hasAll([
+          'bucketId', 'bucketName', 'folderId', 'folderPath', 'name', 'nameLower',
+          'extension', 'mimeType', 'sizeBytes', 'storagePath', 'storageBucket',
+          'storageProvider', 'ownerId', 'uploaderName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bucketId', 'bucketName', 'folderId', 'folderPath', 'name', 'nameLower',
+          'extension', 'mimeType', 'sizeBytes', 'storagePath', 'storageBucket',
+          'storageProvider', 'ownerId', 'uploaderName', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.bucketId)
+        && data.bucketId == bucketId
+        && isValidBucketSlug(data.bucketName)
+        && isValidFolderRef(data.folderId)
+        && data.folderPath is string && data.folderPath.size() <= 500
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.nameLower is string && data.nameLower.size() >= 1 && data.nameLower.size() <= 200
+        && data.extension in ['pdf', 'docx', 'xlsx', 'jpg']
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 120
+        && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 52428800
+        && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 600
+        && data.storagePath.matches('^vault/' + request.auth.uid + '/.*$')
+        && data.storageBucket is string && data.storageBucket.size() >= 1 && data.storageBucket.size() <= 128
+        && data.storageProvider == 'firebase-storage'
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.uploaderName is string && data.uploaderName.size() >= 1 && data.uploaderName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function bucketOwnedStrictlyByCaller(bucketId) {
+      return exists(/databases/$(database)/documents/buckets/$(bucketId))
+        && get(/databases/$(database)/documents/buckets/$(bucketId)).data.ownerId == request.auth.uid;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          !('email' in existing())
+            ? incoming().email == request.auth.token.email
+            : incoming().email == existing().email
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'displayName', 'seededDefaultBuckets', 'updatedAt',
+          'role', 'status', 'department', 'identityNumber'
+        ]);
+      allow delete: if false;
+    }
+
+    // Strict per-account data privacy: ONLY ownerId == request.auth.uid can access
+    match /buckets/{bucketId} {
+      allow get: if isValidId(bucketId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(bucketId)
+        && isVerified()
+        && isValidBucket(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(bucketId)
+        && isVerified()
+        && existing().ownerId == request.auth.uid
+        && isValidBucket(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'storageClass', 'updatedAt']);
+      allow delete: if isValidId(bucketId)
+        && isVerified()
+        && existing().ownerId == request.auth.uid;
+
+      match /folders/{folderId} {
+        allow get: if isValidId(bucketId) && isValidId(folderId)
+          && isSignedIn()
+          && existing().ownerId == request.auth.uid
+          && bucketOwnedStrictlyByCaller(bucketId);
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(bucketId) && isValidId(folderId)
+          && isVerified()
+          && isValidFolder(incoming(), bucketId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && bucketOwnedStrictlyByCaller(bucketId);
+        allow update: if isValidId(bucketId) && isValidId(folderId)
+          && isVerified()
+          && existing().ownerId == request.auth.uid
+          && isValidFolder(incoming(), bucketId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().bucketId == existing().bucketId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && bucketOwnedStrictlyByCaller(bucketId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'path', 'updatedAt']);
+        allow delete: if isValidId(bucketId) && isValidId(folderId)
+          && isVerified()
+          && existing().ownerId == request.auth.uid
+          && bucketOwnedStrictlyByCaller(bucketId);
+      }
+
+      match /files/{fileId} {
+        allow get: if isValidId(bucketId) && isValidId(fileId)
+          && isSignedIn()
+          && existing().ownerId == request.auth.uid
+          && bucketOwnedStrictlyByCaller(bucketId);
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(bucketId) && isValidId(fileId)
+          && isVerified()
+          && isValidFile(incoming(), bucketId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && bucketOwnedStrictlyByCaller(bucketId);
+        allow update: if isValidId(bucketId) && isValidId(fileId)
+          && isVerified()
+          && existing().ownerId == request.auth.uid
+          && isValidFile(incoming(), bucketId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().bucketId == existing().bucketId
+          && incoming().storagePath == existing().storagePath
+          && incoming().storageBucket == existing().storageBucket
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && bucketOwnedStrictlyByCaller(bucketId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameLower', 'folderId', 'folderPath', 'updatedAt']);
+        allow delete: if isValidId(bucketId) && isValidId(fileId)
+          && isVerified()
+          && existing().ownerId == request.auth.uid
+          && bucketOwnedStrictlyByCaller(bucketId);
+      }
+    }
+  }
+}
