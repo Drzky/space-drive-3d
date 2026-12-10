@@ -24,8 +24,8 @@ import {
   formatDateId,
   normalizeBucketSlug,
 } from '../lib/formatters';
-import { updateOwnDisplayName } from '../services/firestoreService';
-import { fetchStorageFileBlob, getStorageFileUrl } from '../services/storageApi';
+import { fetchFileContentBlob, updateOwnDisplayName } from '../services/firestoreService';
+import { getStorageFileUrl } from '../services/storageApi';
 import type { BucketCategory, StorageClassType, StorageFile, UserProfile } from '../types/storage';
 import { SpaceScene3D } from './SpaceScene3D';
 
@@ -405,22 +405,26 @@ export function FilePreviewModal({ file, onClose, onDownload }: FilePreviewModal
     setLoading(true);
     setError(null);
 
-    fetchStorageFileBlob(file.storagePath)
+    fetchFileContentBlob(file)
       .then((blob) => {
         if (cancelled) return;
         createdUrl = URL.createObjectURL(blob);
         setObjectUrl(createdUrl);
       })
-      .catch(async () => {
+      .catch(async (err) => {
         if (cancelled) return;
+        if (file.storageProvider === 'firestore-vault') {
+          setError(err instanceof Error ? err.message : 'Gagal memuat pratinjau file.');
+          return;
+        }
         try {
           const directUrl = await getStorageFileUrl(file.storagePath);
           if (!cancelled) {
             setObjectUrl(directUrl);
           }
-        } catch (err) {
+        } catch (urlErr) {
           if (!cancelled) {
-            setError(err instanceof Error ? err.message : 'Gagal memuat pratinjau file.');
+            setError(urlErr instanceof Error ? urlErr.message : 'Gagal memuat pratinjau file.');
           }
         }
       })
@@ -522,7 +526,9 @@ export function FilePreviewModal({ file, onClose, onDownload }: FilePreviewModal
 
         <div className="px-6 py-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B101D] flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
           <span className="font-mono truncate max-w-xl">Path: {file.storagePath}</span>
-          <span>Driver: Firebase Storage</span>
+          <span>
+            Driver: {file.storageProvider === 'firestore-vault' ? 'Firestore Vault' : 'Firebase Storage'}
+          </span>
         </div>
       </div>
     </div>

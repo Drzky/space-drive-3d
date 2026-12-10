@@ -215,7 +215,7 @@
         },
         "storageProvider": {
           "type": "string",
-          "enum": ["firebase-storage"],
+          "enum": ["firebase-storage", "firestore-vault"],
           "description": "Storage driver identifier."
         },
         "ownerId": {

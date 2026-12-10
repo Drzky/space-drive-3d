@@ -25,7 +25,17 @@ import {
   type StorageFolder,
   type UserProfile,
 } from '../types/storage';
-import { deleteStorageObject, deleteStoragePrefix } from './storageApi';
+import {
+  base64ChunksToBlob,
+  deleteStorageObject,
+  deleteStoragePrefix,
+  fetchFirebaseStorageBlob,
+  fileToBase64Chunks,
+  FIRESTORE_VAULT_MAX_BYTES,
+  sanitizeSegment,
+  tryUploadToFirebaseStorage,
+  validateUploadFile,
+} from './storageApi';
 
 function toMillis(ts: unknown): number {
   if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as Timestamp).toMillis === 'function') {
@@ -283,6 +293,8 @@ export async function listBucketFiles(uid: string, bucketId: string): Promise<St
     return snap.docs
       .map((d) => {
         const data = d.data();
+        const provider: 'firebase-storage' | 'firestore-vault' =
+          data.storageProvider === 'firestore-vault' ? 'firestore-vault' : 'firebase-storage';
         return {
           id: d.id,
           bucketId: String(data.bucketId),
@@ -296,7 +308,7 @@ export async function listBucketFiles(uid: string, bucketId: string): Promise<St
           sizeBytes: Number(data.sizeBytes || 0),
           storagePath: String(data.storagePath || data.gcsObjectKey || ''),
           storageBucket: String(data.storageBucket || data.gcsBucket || ''),
-          storageProvider: 'firebase-storage' as const,
+          storageProvider: provider,
           ownerId: String(data.ownerId),
           uploaderName: String(data.uploaderName || 'Pengguna'),
           createdAtMs: toMillis(data.createdAt),
@@ -346,22 +358,106 @@ export async function createFolder(params: {
   }
 }
 
-export async function createFileMetadata(params: {
+export async function uploadAndSaveFile(params: {
   uid: string;
   uploaderName: string;
   bucketId: string;
   bucketName: string;
   folderId: string;
   folderPath: string;
-  name: string;
-  extension: AllowedExtension;
-  mimeType: string;
-  sizeBytes: number;
-  storagePath: string;
-  storageBucket: string;
+  file: File;
+  onProgress?: (percent: number) => void;
 }): Promise<StorageFile> {
+  const validated = await validateUploadFile(params.file);
   const fileId = crypto.randomUUID().replace(/-/g, '').slice(0, 20);
   const docPath = `buckets/${params.bucketId}/files/${fileId}`;
+
+  let storagePath = '';
+  let storageBucket = '';
+  let storageProvider: 'firebase-storage' | 'firestore-vault' = 'firebase-storage';
+
+  try {
+    const uploaded = await tryUploadToFirebaseStorage({
+      file: params.file,
+      validated,
+      bucketName: params.bucketName,
+      folderPath: params.folderPath || 'root',
+      onProgress: params.onProgress,
+    });
+    storagePath = uploaded.storagePath;
+    storageBucket = uploaded.storageBucket;
+    storageProvider = 'firebase-storage';
+  } catch (storageErr) {
+    // Fallback cleanly to private per-account Firestore Vault if Firebase Storage isn't activated yet (404 / Spark plan)
+    if (validated.sizeBytes > FIRESTORE_VAULT_MAX_BYTES) {
+      throw new Error(
+        `Firebase Storage belum diaktifkan di Console (maksimal Firestore Vault 8 MB). Aktifkan Storage di Firebase Console untuk file hingga 50 MB. (${storageErr instanceof Error ? storageErr.message : 'Storage unavailable'})`
+      );
+    }
+
+    const safeName = sanitizeSegment(validated.name) || `dokumen.${validated.extension}`;
+    storagePath = `firestore-vault/${params.uid}/${params.bucketName}/${fileId}-${safeName}`;
+    storageBucket = 'firestore-vault';
+    storageProvider = 'firestore-vault';
+
+    const chunks = await fileToBase64Chunks(params.file);
+    try {
+      await setDoc(doc(db, 'buckets', params.bucketId, 'files', fileId), {
+        bucketId: params.bucketId,
+        bucketName: params.bucketName,
+        folderId: params.folderId,
+        folderPath: params.folderPath.slice(0, 500),
+        name: validated.name,
+        nameLower: validated.name.toLowerCase().slice(0, 200),
+        extension: validated.extension,
+        mimeType: validated.mimeType,
+        sizeBytes: validated.sizeBytes,
+        storagePath: storagePath.slice(0, 600),
+        storageBucket,
+        storageProvider,
+        ownerId: params.uid,
+        uploaderName: params.uploaderName.slice(0, 120),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      for (let i = 0; i < chunks.length; i++) {
+        await setDoc(doc(db, 'buckets', params.bucketId, 'files', fileId, 'chunks', `c${i}`), {
+          bucketId: params.bucketId,
+          fileId,
+          chunkIndex: i,
+          chunkData: chunks[i],
+          ownerId: params.uid,
+          createdAt: serverTimestamp(),
+        });
+        if (params.onProgress) {
+          params.onProgress(Math.round(((i + 1) / chunks.length) * 100));
+        }
+      }
+
+      return {
+        id: fileId,
+        bucketId: params.bucketId,
+        bucketName: params.bucketName,
+        folderId: params.folderId,
+        folderPath: params.folderPath.slice(0, 500),
+        name: validated.name,
+        nameLower: validated.name.toLowerCase().slice(0, 200),
+        extension: validated.extension,
+        mimeType: validated.mimeType,
+        sizeBytes: validated.sizeBytes,
+        storagePath: storagePath.slice(0, 600),
+        storageBucket,
+        storageProvider,
+        ownerId: params.uid,
+        uploaderName: params.uploaderName.slice(0, 120),
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, docPath);
+    }
+  }
 
   try {
     await setDoc(doc(db, 'buckets', params.bucketId, 'files', fileId), {
@@ -369,14 +465,14 @@ export async function createFileMetadata(params: {
       bucketName: params.bucketName,
       folderId: params.folderId,
       folderPath: params.folderPath.slice(0, 500),
-      name: params.name.slice(0, 200),
-      nameLower: params.name.toLowerCase().slice(0, 200),
-      extension: params.extension,
-      mimeType: params.mimeType.slice(0, 120),
-      sizeBytes: params.sizeBytes,
-      storagePath: params.storagePath.slice(0, 600),
-      storageBucket: params.storageBucket.slice(0, 128),
-      storageProvider: 'firebase-storage',
+      name: validated.name,
+      nameLower: validated.name.toLowerCase().slice(0, 200),
+      extension: validated.extension,
+      mimeType: validated.mimeType,
+      sizeBytes: validated.sizeBytes,
+      storagePath: storagePath.slice(0, 600),
+      storageBucket: storageBucket.slice(0, 128),
+      storageProvider,
       ownerId: params.uid,
       uploaderName: params.uploaderName.slice(0, 120),
       createdAt: serverTimestamp(),
@@ -389,14 +485,14 @@ export async function createFileMetadata(params: {
       bucketName: params.bucketName,
       folderId: params.folderId,
       folderPath: params.folderPath.slice(0, 500),
-      name: params.name.slice(0, 200),
-      nameLower: params.name.toLowerCase().slice(0, 200),
-      extension: params.extension,
-      mimeType: params.mimeType.slice(0, 120),
-      sizeBytes: params.sizeBytes,
-      storagePath: params.storagePath.slice(0, 600),
-      storageBucket: params.storageBucket.slice(0, 128),
-      storageProvider: 'firebase-storage',
+      name: validated.name,
+      nameLower: validated.name.toLowerCase().slice(0, 200),
+      extension: validated.extension,
+      mimeType: validated.mimeType,
+      sizeBytes: validated.sizeBytes,
+      storagePath: storagePath.slice(0, 600),
+      storageBucket: storageBucket.slice(0, 128),
+      storageProvider,
       ownerId: params.uid,
       uploaderName: params.uploaderName.slice(0, 120),
       createdAtMs: Date.now(),
@@ -407,8 +503,62 @@ export async function createFileMetadata(params: {
   }
 }
 
+export async function fetchFileContentBlob(file: StorageFile): Promise<Blob> {
+  if (file.storageProvider === 'firestore-vault' || file.storagePath.startsWith('firestore-vault/')) {
+    const chunksPath = `buckets/${file.bucketId}/files/${file.id}/chunks`;
+    try {
+      const q = query(
+        collection(db, 'buckets', file.bucketId, 'files', file.id, 'chunks'),
+        where('ownerId', '==', file.ownerId),
+        limit(50)
+      );
+      const snap = await getDocs(q);
+      const ordered = snap.docs
+        .map((d) => ({
+          idx: Number(d.data().chunkIndex || 0),
+          data: String(d.data().chunkData || ''),
+        }))
+        .sort((a, b) => a.idx - b.idx);
+
+      if (ordered.length === 0) {
+        throw new Error('Konten dokumen tidak ditemukan di Firestore Vault.');
+      }
+      return base64ChunksToBlob(
+        ordered.map((c) => c.data),
+        file.mimeType
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('Konten dokumen')) {
+        throw error;
+      }
+      handleFirestoreError(error, OperationType.LIST, chunksPath);
+    }
+  }
+
+  return await fetchFirebaseStorageBlob(file.storagePath);
+}
+
+async function deleteFileChunks(bucketId: string, fileId: string, ownerId: string): Promise<void> {
+  const q = query(
+    collection(db, 'buckets', bucketId, 'files', fileId, 'chunks'),
+    where('ownerId', '==', ownerId),
+    limit(50)
+  );
+  const snap = await getDocs(q);
+  if (snap.empty) return;
+  const batch = writeBatch(db);
+  for (const d of snap.docs) {
+    batch.delete(d.ref);
+  }
+  await batch.commit();
+}
+
 export async function deleteSingleFile(file: StorageFile): Promise<void> {
-  await deleteStorageObject(file.storagePath);
+  if (file.storageProvider === 'firestore-vault' || file.storagePath.startsWith('firestore-vault/')) {
+    await deleteFileChunks(file.bucketId, file.id, file.ownerId);
+  } else {
+    await deleteStorageObject(file.storagePath);
+  }
 
   const docPath = `buckets/${file.bucketId}/files/${file.id}`;
   try {
@@ -439,7 +589,11 @@ export async function deleteFolderCascade(params: {
 
   const filesToDelete = params.allFiles.filter((file) => targetFolderIds.has(file.folderId));
   for (const file of filesToDelete) {
-    await deleteStorageObject(file.storagePath);
+    if (file.storageProvider === 'firestore-vault' || file.storagePath.startsWith('firestore-vault/')) {
+      await deleteFileChunks(params.bucket.id, file.id, params.uid);
+    } else {
+      await deleteStorageObject(file.storagePath);
+    }
   }
 
   await deleteStoragePrefix(`vault/${params.uid}/${params.bucket.name}/${params.folder.path}`);
@@ -463,7 +617,11 @@ export async function deleteBucketCascade(uid: string, bucket: StorageBucket): P
   const files = await listBucketFiles(uid, bucket.id);
 
   for (const file of files) {
-    await deleteStorageObject(file.storagePath);
+    if (file.storageProvider === 'firestore-vault' || file.storagePath.startsWith('firestore-vault/')) {
+      await deleteFileChunks(bucket.id, file.id, uid);
+    } else {
+      await deleteStorageObject(file.storagePath);
+    }
   }
 
   await deleteStoragePrefix(`vault/${uid}/${bucket.name}`);

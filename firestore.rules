@@ -100,14 +100,28 @@ service cloud.firestore {
         && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 120
         && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 52428800
         && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 600
-        && data.storagePath.matches('^vault/' + request.auth.uid + '/.*$')
+        && (
+          data.storagePath.matches('^vault/' + request.auth.uid + '/.*$')
+          || data.storagePath.matches('^firestore-vault/' + request.auth.uid + '/.*$')
+        )
         && data.storageBucket is string && data.storageBucket.size() >= 1 && data.storageBucket.size() <= 128
-        && data.storageProvider == 'firebase-storage'
+        && data.storageProvider in ['firebase-storage', 'firestore-vault']
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && data.uploaderName is string && data.uploaderName.size() >= 1 && data.uploaderName.size() <= 120
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidChunk(data, bucketId, fileId) {
+      return data.keys().hasAll(['bucketId', 'fileId', 'chunkIndex', 'chunkData', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['bucketId', 'fileId', 'chunkIndex', 'chunkData', 'ownerId', 'createdAt'])
+        && isValidId(data.bucketId) && data.bucketId == bucketId
+        && isValidId(data.fileId) && data.fileId == fileId
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 32
+        && data.chunkData is string && data.chunkData.size() >= 1 && data.chunkData.size() <= 750000
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.createdAt is timestamp;
     }
 
     function bucketOwnedStrictlyByCaller(bucketId) {
@@ -225,6 +239,25 @@ service cloud.firestore {
           && isVerified()
           && existing().ownerId == request.auth.uid
           && bucketOwnedStrictlyByCaller(bucketId);
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(bucketId) && isValidId(fileId) && isValidId(chunkId)
+            && isSignedIn()
+            && existing().ownerId == request.auth.uid
+            && bucketOwnedStrictlyByCaller(bucketId);
+          allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+          allow create: if isValidId(bucketId) && isValidId(fileId) && isValidId(chunkId)
+            && isVerified()
+            && isValidChunk(incoming(), bucketId, fileId)
+            && incoming().ownerId == request.auth.uid
+            && incoming().createdAt == request.time
+            && bucketOwnedStrictlyByCaller(bucketId);
+          allow update: if false;
+          allow delete: if isValidId(bucketId) && isValidId(fileId) && isValidId(chunkId)
+            && isVerified()
+            && existing().ownerId == request.auth.uid
+            && bucketOwnedStrictlyByCaller(bucketId);
+        }
       }
     }
   }

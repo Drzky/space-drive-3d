@@ -10,15 +10,21 @@ import { auth, firebaseConfig, storage } from '../lib/firebase';
 import { detectAllowedExtension, MAX_UPLOAD_BYTES } from '../lib/formatters';
 import type { AllowedExtension } from '../types/storage';
 
-export interface UploadedStorageResult {
+export interface ValidatedUploadFile {
   name: string;
   extension: AllowedExtension;
   mimeType: string;
   sizeBytes: number;
+}
+
+export interface UploadedStorageResult extends ValidatedUploadFile {
   storagePath: string;
   storageBucket: string;
-  storageProvider: 'firebase-storage';
+  storageProvider: 'firebase-storage' | 'firestore-vault';
 }
+
+export const FIRESTORE_VAULT_MAX_BYTES = 8 * 1024 * 1024; // 8 MB max via Firestore chunks (16 x 512KB binary)
+const CHUNK_BINARY_BYTES = 480 * 1024; // ~640 KB base64 per doc (well below 1 MiB Firestore limit)
 
 const CANONICAL_MIME: Record<AllowedExtension, string> = {
   pdf: 'application/pdf',
@@ -27,14 +33,22 @@ const CANONICAL_MIME: Record<AllowedExtension, string> = {
   jpg: 'image/jpeg',
 };
 
-function sanitizeSegment(segment: string): string {
+export function sanitizeSegment(segment: string): string {
   return segment
     .replace(/[^a-zA-Z0-9._-]/g, '_')
     .replace(/_{2,}/g, '_')
     .slice(0, 120);
 }
 
-async function validateMagicBytes(file: File, ext: AllowedExtension): Promise<void> {
+export async function validateUploadFile(file: File): Promise<ValidatedUploadFile> {
+  const ext = detectAllowedExtension(file.name);
+  if (!ext) {
+    throw new Error('Format file harus PDF, DOCX, XLSX, atau JPG.');
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error('Ukuran file melebihi batas maksimal 50 MB.');
+  }
+
   const headerSlice = await file.slice(0, 8).arrayBuffer();
   const bytes = new Uint8Array(headerSlice);
   if (bytes.length < 3) {
@@ -57,6 +71,13 @@ async function validateMagicBytes(file: File, ext: AllowedExtension): Promise<vo
       throw new Error(`File "${file.name}" bukan gambar JPG/JPEG yang valid.`);
     }
   }
+
+  return {
+    name: file.name.slice(0, 200),
+    extension: ext,
+    mimeType: CANONICAL_MIME[ext],
+    sizeBytes: file.size,
+  };
 }
 
 function mapStorageError(err: unknown): string {
@@ -64,9 +85,9 @@ function mapStorageError(err: unknown): string {
     err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
   switch (code) {
     case 'storage/unauthorized':
-      return 'Akses Firebase Storage ditolak. Pastikan fitur Firebase Storage sudah diaktifkan dan Rules mengizinkan jalur /vault/{userId}/.';
+      return 'Akses Firebase Storage ditolak. Aktifkan Firebase Storage dan pasang storage.rules.';
     case 'storage/bucket-not-found':
-      return 'Bucket Firebase Storage belum aktif. Buka Firebase Console → Storage → Get Started.';
+      return 'Bucket Firebase Storage belum aktif di Firebase Console.';
     case 'storage/quota-exceeded':
       return 'Kuota Firebase Storage penuh.';
     case 'storage/unauthenticated':
@@ -78,8 +99,39 @@ function mapStorageError(err: unknown): string {
   }
 }
 
-export async function uploadFileToFirebaseStorage(params: {
+export async function fileToBase64Chunks(file: File): Promise<string[]> {
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunks: string[] = [];
+
+  for (let offset = 0; offset < bytes.length; offset += CHUNK_BINARY_BYTES) {
+    const slice = bytes.subarray(offset, offset + CHUNK_BINARY_BYTES);
+    let binary = '';
+    const subStep = 0x8000;
+    for (let i = 0; i < slice.length; i += subStep) {
+      binary += String.fromCharCode(...slice.subarray(i, i + subStep));
+    }
+    chunks.push(btoa(binary));
+  }
+
+  return chunks;
+}
+
+export function base64ChunksToBlob(base64Chunks: string[], mimeType: string): Blob {
+  const byteArrays = base64Chunks.map((b64) => {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  });
+  return new Blob(byteArrays, { type: mimeType });
+}
+
+export async function tryUploadToFirebaseStorage(params: {
   file: File;
+  validated: ValidatedUploadFile;
   bucketName: string;
   folderPath: string;
   onProgress?: (percent: number) => void;
@@ -89,65 +141,58 @@ export async function uploadFileToFirebaseStorage(params: {
     throw new Error('Silakan masuk terlebih dahulu untuk mengunggah dokumen.');
   }
 
-  const ext = detectAllowedExtension(params.file.name);
-  if (!ext) {
-    throw new Error('Format file harus PDF, DOCX, XLSX, atau JPG.');
-  }
-  if (params.file.size > MAX_UPLOAD_BYTES) {
-    throw new Error('Ukuran file melebihi batas maksimal 50 MB.');
-  }
+  const safeFolder =
+    params.folderPath
+      .split('/')
+      .filter(Boolean)
+      .map(sanitizeSegment)
+      .join('/') || 'root';
 
-  await validateMagicBytes(params.file, ext);
-
-  const safeFolder = params.folderPath
-    .split('/')
-    .filter(Boolean)
-    .map(sanitizeSegment)
-    .join('/') || 'root';
-
-  const safeName = sanitizeSegment(params.file.name) || `dokumen.${ext}`;
+  const safeName = sanitizeSegment(params.file.name) || `dokumen.${params.validated.extension}`;
   const storagePath = `vault/${user.uid}/${params.bucketName}/${safeFolder}/${Date.now()}-${safeName}`;
-  const mimeType = CANONICAL_MIME[ext];
-
   const storageRef = ref(storage, storagePath);
 
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const task = uploadBytesResumable(storageRef, params.file, {
-        contentType: mimeType,
-        customMetadata: {
-          ownerId: user.uid,
-          bucketName: params.bucketName,
-        },
-      });
-
-      task.on(
-        'state_changed',
-        (snap) => {
-          if (params.onProgress && snap.totalBytes > 0) {
-            params.onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
-          }
-        },
-        (error) => reject(error),
-        () => resolve()
-      );
+  await new Promise<void>((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, params.file, {
+      contentType: params.validated.mimeType,
+      customMetadata: {
+        ownerId: user.uid,
+        bucketName: params.bucketName,
+      },
     });
-  } catch (err) {
-    throw new Error(mapStorageError(err));
-  }
+
+    const timeout = window.setTimeout(() => {
+      task.cancel();
+      reject(new Error('storage/timeout'));
+    }, 6500);
+
+    task.on(
+      'state_changed',
+      (snap) => {
+        if (params.onProgress && snap.totalBytes > 0) {
+          params.onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
+        }
+      },
+      (error) => {
+        window.clearTimeout(timeout);
+        reject(error);
+      },
+      () => {
+        window.clearTimeout(timeout);
+        resolve();
+      }
+    );
+  });
 
   return {
-    name: params.file.name.slice(0, 200),
-    extension: ext,
-    mimeType,
-    sizeBytes: params.file.size,
+    ...params.validated,
     storagePath,
     storageBucket: firebaseConfig.storageBucket || storage.app.options.storageBucket || 'firebase-storage',
     storageProvider: 'firebase-storage',
   };
 }
 
-export async function fetchStorageFileBlob(storagePath: string): Promise<Blob> {
+export async function fetchFirebaseStorageBlob(storagePath: string): Promise<Blob> {
   const storageRef = ref(storage, storagePath);
   try {
     return await getBlob(storageRef);
@@ -174,7 +219,7 @@ export async function getStorageFileUrl(storagePath: string): Promise<string> {
 }
 
 export async function deleteStorageObject(storagePath: string): Promise<void> {
-  if (!storagePath) return;
+  if (!storagePath || storagePath.startsWith('firestore-vault/')) return;
   try {
     await deleteObject(ref(storage, storagePath));
   } catch (err) {
@@ -188,7 +233,7 @@ export async function deleteStorageObject(storagePath: string): Promise<void> {
 }
 
 export async function deleteStoragePrefix(prefixPath: string): Promise<void> {
-  if (!prefixPath) return;
+  if (!prefixPath || prefixPath.startsWith('firestore-vault/')) return;
   try {
     const folderRef = ref(storage, prefixPath);
     const listed = await listAll(folderRef);

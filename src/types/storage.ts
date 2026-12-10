@@ -48,7 +48,7 @@ export interface StorageFile {
   sizeBytes: number;
   storagePath: string;
   storageBucket: string;
-  storageProvider: 'firebase-storage';
+  storageProvider: 'firebase-storage' | 'firestore-vault';
   ownerId: string;
   uploaderName: string;
   createdAtMs: number;

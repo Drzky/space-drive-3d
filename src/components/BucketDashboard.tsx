@@ -35,21 +35,18 @@ import {
 import { detectAllowedExtension, formatBytes, formatDateId, MAX_UPLOAD_BYTES } from '../lib/formatters';
 import {
   createBucket,
-  createFileMetadata,
   createFolder,
   deleteBucketCascade,
   deleteFolderCascade,
   deleteSingleFile,
+  fetchFileContentBlob,
   listBucketFiles,
   listBucketFolders,
   listUserBuckets,
   restoreMissingDefaultBuckets,
+  uploadAndSaveFile,
 } from '../services/firestoreService';
-import {
-  fetchStorageFileBlob,
-  getStorageFileUrl,
-  uploadFileToFirebaseStorage,
-} from '../services/storageApi';
+import { getStorageFileUrl } from '../services/storageApi';
 import {
   DEFAULT_INSTITUTION_BUCKETS,
   type AllowedExtension,
@@ -467,26 +464,15 @@ export function BucketDashboard({
       setUploadCurrentName(file.name);
       setUploadPercent(0);
       try {
-        const uploaded = await uploadFileToFirebaseStorage({
-          file,
-          bucketName: activeBucket.name,
-          folderPath: activeFolderPath || 'root',
-          onProgress: (pct) => setUploadPercent(pct),
-        });
-
-        const metadata = await createFileMetadata({
+        const metadata = await uploadAndSaveFile({
           uid: user.uid,
           uploaderName: userProfile.displayName || user.email || 'Pengguna',
           bucketId: activeBucket.id,
           bucketName: activeBucket.name,
           folderId: activeFolderId,
           folderPath: activeFolderPath,
-          name: uploaded.name,
-          extension: uploaded.extension,
-          mimeType: uploaded.mimeType,
-          sizeBytes: uploaded.sizeBytes,
-          storagePath: uploaded.storagePath,
-          storageBucket: uploaded.storageBucket,
+          file,
+          onProgress: (pct) => setUploadPercent(pct),
         });
 
         setFilesByBucket((prev) => ({
@@ -497,7 +483,7 @@ export function BucketDashboard({
       } catch (err) {
         pushToast(
           'error',
-          `Gagal mengunggah "${file.name}": ${err instanceof Error ? err.message : 'Kesalahan Firebase Storage'}`
+          `Gagal mengunggah "${file.name}": ${err instanceof Error ? err.message : 'Kesalahan Firebase'}`
         );
       }
     }
@@ -513,7 +499,7 @@ export function BucketDashboard({
 
   const handleDownloadFile = async (file: StorageFile) => {
     try {
-      const blob = await fetchStorageFileBlob(file.storagePath);
+      const blob = await fetchFileContentBlob(file);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -522,7 +508,11 @@ export function BucketDashboard({
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch {
+    } catch (err) {
+      if (file.storageProvider === 'firestore-vault') {
+        pushToast('error', err instanceof Error ? err.message : 'Gagal mengunduh file.');
+        return;
+      }
       try {
         const directUrl = await getStorageFileUrl(file.storagePath);
         const a = document.createElement('a');
@@ -533,8 +523,8 @@ export function BucketDashboard({
         document.body.appendChild(a);
         a.click();
         a.remove();
-      } catch (err) {
-        pushToast('error', err instanceof Error ? err.message : 'Gagal mengunduh file.');
+      } catch (urlErr) {
+        pushToast('error', urlErr instanceof Error ? urlErr.message : 'Gagal mengunduh file.');
       }
     }
   };
@@ -1301,7 +1291,7 @@ export function BucketDashboard({
                                     {file.name}
                                   </span>
                                   <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                                    {file.extension.toUpperCase()} · Firebase Storage
+                                    {file.extension.toUpperCase()} · {file.storageProvider === 'firestore-vault' ? 'Firestore Vault' : 'Firebase Storage'}
                                   </span>
                                 </div>
                               </button>
