@@ -2,11 +2,14 @@ export type BucketCategory = 'akademik' | 'dosen' | 'materi' | 'administrasi' | 
 export type StorageClassType = 'STANDARD' | 'NEARLINE' | 'COLDLINE';
 export type AllowedExtension = 'pdf' | 'docx' | 'xlsx' | 'jpg';
 
+export type UserRole = 'admin' | 'pengguna';
+export const BOOTSTRAP_ADMIN_EMAIL = 'drosadi768@gmail.com';
+
 export interface UserProfile {
   uid: string;
   email: string;
   displayName: string;
-  seededDefaultBuckets: boolean;
+  role: UserRole;
   createdAtMs: number;
   updatedAtMs: number;
 }

@@ -26,6 +26,17 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == ownerId;
     }
 
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'drosadi768@gmail.com';
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        isBootstrapAdmin()
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -39,14 +50,23 @@ service cloud.firestore {
     }
 
     function isValidUserProfile(data) {
-      return data.keys().hasAll(['uid', 'email', 'displayName', 'seededDefaultBuckets', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'seededDefaultBuckets', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
-        && data.seededDefaultBuckets is bool
+        && data.role in ['admin', 'pengguna']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['uid', 'email', 'assignedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'assignedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidId(data.assignedBy)
+        && data.createdAt is timestamp;
     }
 
     function isValidBucket(data) {
@@ -59,7 +79,6 @@ service cloud.firestore {
         && data.region is string && data.region.size() >= 2 && data.region.size() <= 40
         && data.isDefault is bool
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -73,7 +92,6 @@ service cloud.firestore {
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100 && data.name.matches('^[^/\\\\]+$')
         && data.path is string && data.path.size() >= 1 && data.path.size() <= 500
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -101,13 +119,12 @@ service cloud.firestore {
         && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 52428800
         && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 600
         && (
-          data.storagePath.matches('^vault/' + request.auth.uid + '/.*$')
-          || data.storagePath.matches('^firestore-vault/' + request.auth.uid + '/.*$')
+          data.storagePath.matches('^vault/[a-zA-Z0-9_\\-]+/.*$')
+          || data.storagePath.matches('^firestore-vault/[a-zA-Z0-9_\\-]+/.*$')
         )
         && data.storageBucket is string && data.storageBucket.size() >= 1 && data.storageBucket.size() <= 128
         && data.storageProvider in ['firebase-storage', 'firestore-vault']
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && data.uploaderName is string && data.uploaderName.size() >= 1 && data.uploaderName.size() <= 120
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -120,29 +137,46 @@ service cloud.firestore {
         && isValidId(data.fileId) && data.fileId == fileId
         && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 32
         && data.chunkData is string && data.chunkData.size() >= 1 && data.chunkData.size() <= 750000
-        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
         && data.createdAt is timestamp;
     }
 
-    function bucketOwnedStrictlyByCaller(bucketId) {
-      return exists(/databases/$(database)/documents/buckets/$(bucketId))
-        && get(/databases/$(database)/documents/buckets/$(bucketId)).data.ownerId == request.auth.uid;
+    function bucketExists(bucketId) {
+      return exists(/databases/$(database)/documents/buckets/$(bucketId));
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(adminUid)
+        && isAdmin()
+        && isValidAdminMarker(incoming())
+        && incoming().uid == adminUid
+        && incoming().assignedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(adminUid)
+        && isAdmin()
+        && adminUid != request.auth.uid;
     }
 
     match /users/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId);
-      allow list: if false;
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isValidId(userId)
         && isVerified()
         && isOwner(userId)
         && isValidUserProfile(incoming())
         && incoming().uid == request.auth.uid
         && incoming().email == request.auth.token.email
+        && (
+          incoming().role == 'pengguna'
+          || (isAdmin() && incoming().role == 'admin')
+        )
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isVerified()
-        && isOwner(userId)
         && isValidUserProfile(incoming())
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
@@ -152,80 +186,95 @@ service cloud.firestore {
             ? incoming().email == request.auth.token.email
             : incoming().email == existing().email
         )
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'email', 'displayName', 'seededDefaultBuckets', 'updatedAt',
-          'role', 'status', 'department', 'identityNumber'
-        ]);
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'role', 'displayName', 'email', 'updatedAt',
+              'seededDefaultBuckets', 'status', 'department', 'identityNumber'
+            ])
+          )
+          || (
+            isOwner(userId)
+            && !('role' in existing())
+            && (
+              incoming().role == 'pengguna'
+              || (isAdmin() && incoming().role == 'admin')
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'role', 'displayName', 'email', 'updatedAt',
+              'seededDefaultBuckets', 'status', 'department', 'identityNumber'
+            ])
+          )
+          || (
+            isOwner(userId)
+            && ('role' in existing())
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
       allow delete: if false;
     }
 
-    // Strict per-account data privacy: ONLY ownerId == request.auth.uid can access
+    // Shared Project Workspace: Admin manages everything; Pengguna has Read-Only & Download access
     match /buckets/{bucketId} {
-      allow get: if isValidId(bucketId) && isSignedIn() && existing().ownerId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow get: if isValidId(bucketId) && isVerified();
+      allow list: if isVerified();
       allow create: if isValidId(bucketId)
-        && isVerified()
+        && isAdmin()
         && isValidBucket(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(bucketId)
-        && isVerified()
-        && existing().ownerId == request.auth.uid
+        && isAdmin()
         && isValidBucket(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'storageClass', 'updatedAt']);
-      allow delete: if isValidId(bucketId)
-        && isVerified()
-        && existing().ownerId == request.auth.uid;
+      allow delete: if isValidId(bucketId) && isAdmin();
 
       match /folders/{folderId} {
-        allow get: if isValidId(bucketId) && isValidId(folderId)
-          && isSignedIn()
-          && existing().ownerId == request.auth.uid
-          && bucketOwnedStrictlyByCaller(bucketId);
-        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(bucketId) && isValidId(folderId) && isVerified() && bucketExists(bucketId);
+        allow list: if isVerified();
         allow create: if isValidId(bucketId) && isValidId(folderId)
-          && isVerified()
+          && isAdmin()
           && isValidFolder(incoming(), bucketId)
           && incoming().ownerId == request.auth.uid
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && bucketOwnedStrictlyByCaller(bucketId);
+          && bucketExists(bucketId);
         allow update: if isValidId(bucketId) && isValidId(folderId)
-          && isVerified()
-          && existing().ownerId == request.auth.uid
+          && isAdmin()
           && isValidFolder(incoming(), bucketId)
           && incoming().ownerId == existing().ownerId
           && incoming().bucketId == existing().bucketId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && bucketOwnedStrictlyByCaller(bucketId)
+          && bucketExists(bucketId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'path', 'updatedAt']);
         allow delete: if isValidId(bucketId) && isValidId(folderId)
-          && isVerified()
-          && existing().ownerId == request.auth.uid
-          && bucketOwnedStrictlyByCaller(bucketId);
+          && isAdmin()
+          && bucketExists(bucketId);
       }
 
       match /files/{fileId} {
-        allow get: if isValidId(bucketId) && isValidId(fileId)
-          && isSignedIn()
-          && existing().ownerId == request.auth.uid
-          && bucketOwnedStrictlyByCaller(bucketId);
-        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(bucketId) && isValidId(fileId) && isVerified() && bucketExists(bucketId);
+        allow list: if isVerified();
         allow create: if isValidId(bucketId) && isValidId(fileId)
-          && isVerified()
+          && isAdmin()
           && isValidFile(incoming(), bucketId)
           && incoming().ownerId == request.auth.uid
+          && (
+            incoming().storagePath.matches('^vault/' + request.auth.uid + '/.*$')
+            || incoming().storagePath.matches('^firestore-vault/' + request.auth.uid + '/.*$')
+          )
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && bucketOwnedStrictlyByCaller(bucketId);
+          && bucketExists(bucketId);
         allow update: if isValidId(bucketId) && isValidId(fileId)
-          && isVerified()
-          && existing().ownerId == request.auth.uid
+          && isAdmin()
           && isValidFile(incoming(), bucketId)
           && incoming().ownerId == existing().ownerId
           && incoming().bucketId == existing().bucketId
@@ -233,30 +282,27 @@ service cloud.firestore {
           && incoming().storageBucket == existing().storageBucket
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && bucketOwnedStrictlyByCaller(bucketId)
+          && bucketExists(bucketId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameLower', 'folderId', 'folderPath', 'updatedAt']);
         allow delete: if isValidId(bucketId) && isValidId(fileId)
-          && isVerified()
-          && existing().ownerId == request.auth.uid
-          && bucketOwnedStrictlyByCaller(bucketId);
+          && isAdmin()
+          && bucketExists(bucketId);
 
         match /chunks/{chunkId} {
           allow get: if isValidId(bucketId) && isValidId(fileId) && isValidId(chunkId)
-            && isSignedIn()
-            && existing().ownerId == request.auth.uid
-            && bucketOwnedStrictlyByCaller(bucketId);
-          allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
-          allow create: if isValidId(bucketId) && isValidId(fileId) && isValidId(chunkId)
             && isVerified()
+            && bucketExists(bucketId);
+          allow list: if isVerified();
+          allow create: if isValidId(bucketId) && isValidId(fileId) && isValidId(chunkId)
+            && isAdmin()
             && isValidChunk(incoming(), bucketId, fileId)
             && incoming().ownerId == request.auth.uid
             && incoming().createdAt == request.time
-            && bucketOwnedStrictlyByCaller(bucketId);
+            && bucketExists(bucketId);
           allow update: if false;
           allow delete: if isValidId(bucketId) && isValidId(fileId) && isValidId(chunkId)
-            && isVerified()
-            && existing().ownerId == request.auth.uid
-            && bucketOwnedStrictlyByCaller(bucketId);
+            && isAdmin()
+            && bucketExists(bucketId);
         }
       }
     }

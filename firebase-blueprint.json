@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Private user workspace metadata keyed by Firebase Auth UID.",
+      "description": "Registered account profile with role ('admin' or 'pengguna').",
       "type": "object",
       "properties": {
         "uid": {
@@ -15,7 +15,7 @@
           "type": "string",
           "minLength": 3,
           "maxLength": 160,
-          "description": "Account email address."
+          "description": "Verified account email address."
         },
         "displayName": {
           "type": "string",
@@ -23,9 +23,10 @@
           "maxLength": 120,
           "description": "Display name of the user."
         },
-        "seededDefaultBuckets": {
-          "type": "boolean",
-          "description": "Whether the 5 default buckets have been initialized."
+        "role": {
+          "type": "string",
+          "enum": ["admin", "pengguna"],
+          "description": "User role: admin manages everything; pengguna has real-time read & download access."
         },
         "createdAt": {
           "type": "string",
@@ -38,11 +39,42 @@
           "description": "Server update timestamp."
         }
       },
-      "required": ["uid", "email", "displayName", "seededDefaultBuckets", "createdAt", "updatedAt"]
+      "required": ["uid", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted administrator membership registry keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID granted admin access."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Verified email of the admin account."
+        },
+        "assignedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the administrator who assigned this role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["uid", "email", "assignedBy", "createdAt"]
     },
     "StorageBucket": {
       "title": "StorageBucket",
-      "description": "Private logical bucket metadata owned strictly by a single user.",
+      "description": "Shared project bucket managed by Admins and synced in real-time to Pengguna.",
       "type": "object",
       "properties": {
         "name": {
@@ -50,7 +82,7 @@
           "minLength": 3,
           "maxLength": 63,
           "pattern": "^[a-z0-9][a-z0-9\\-]{1,61}[a-z0-9]$",
-          "description": "Bucket slug name (e.g. bucket-akademik, bucket-dosen)."
+          "description": "Bucket slug name."
         },
         "description": {
           "type": "string",
@@ -65,7 +97,7 @@
         "storageClass": {
           "type": "string",
           "enum": ["STANDARD", "NEARLINE", "COLDLINE"],
-          "description": "Storage retention tier."
+          "description": "Storage tier."
         },
         "region": {
           "type": "string",
@@ -81,7 +113,7 @@
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Owner Firebase Auth UID."
+          "description": "Admin UID that created the bucket."
         },
         "createdAt": {
           "type": "string",
@@ -98,7 +130,7 @@
     },
     "StorageFolder": {
       "title": "StorageFolder",
-      "description": "Hierarchical folder inside a user's private bucket.",
+      "description": "Hierarchical folder managed by Admins inside a bucket.",
       "type": "object",
       "properties": {
         "bucketId": {
@@ -130,7 +162,7 @@
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Owner Firebase Auth UID."
+          "description": "Admin UID that created the folder."
         },
         "createdAt": {
           "type": "string",
@@ -147,7 +179,7 @@
     },
     "StorageFile": {
       "title": "StorageFile",
-      "description": "Private file metadata stored in Firestore, pointing to Firebase Storage object.",
+      "description": "Shared file metadata managed by Admins, readable and downloadable by Pengguna in real time.",
       "type": "object",
       "properties": {
         "bucketId": {
@@ -205,13 +237,13 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 600,
-          "description": "Object path inside Firebase Storage."
+          "description": "Object path in Firebase Storage or Firestore Vault."
         },
         "storageBucket": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "Firebase Storage bucket name."
+          "description": "Storage bucket or vault identifier."
         },
         "storageProvider": {
           "type": "string",
@@ -222,7 +254,7 @@
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Owner Firebase Auth UID."
+          "description": "Admin UID that uploaded the file."
         },
         "uploaderName": {
           "type": "string",
@@ -259,24 +291,46 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "FileChunk": {
+      "title": "FileChunk",
+      "description": "Base64 file data chunk stored in Firestore Vault.",
+      "type": "object",
+      "properties": {
+        "bucketId": { "type": "string", "maxLength": 128 },
+        "fileId": { "type": "string", "maxLength": 128 },
+        "chunkIndex": { "type": "integer" },
+        "chunkData": { "type": "string", "maxLength": 750000 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bucketId", "fileId", "chunkIndex", "chunkData", "ownerId", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Private workspace initialization state per authenticated account."
+      "description": "Registered account profile and role ('admin' or 'pengguna')."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Trusted administrator membership markers."
     },
     "/buckets/{bucketId}": {
       "schema": { "$ref": "#/entities/StorageBucket" },
-      "description": "Strictly private storage buckets per user account."
+      "description": "Shared project buckets managed by Admins and synced in real-time to Pengguna."
     },
     "/buckets/{bucketId}/folders/{folderId}": {
       "schema": { "$ref": "#/entities/StorageFolder" },
-      "description": "Private folders inside a user's storage bucket."
+      "description": "Folders managed by Admins inside a bucket."
     },
     "/buckets/{bucketId}/files/{fileId}": {
       "schema": { "$ref": "#/entities/StorageFile" },
-      "description": "Private file metadata records pointing to Firebase Storage."
+      "description": "File records managed by Admins and readable/downloadable by Pengguna."
+    },
+    "/buckets/{bucketId}/files/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/FileChunk" },
+      "description": "Chunked binary content for Firestore Vault files."
     }
   }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -12,8 +12,13 @@ import {
   Image as ImageIcon,
   Loader2,
   Lock,
+  Pencil,
   Rocket,
+  Search,
+  Shield,
+  ShieldAlert,
   UserCheck,
+  Users,
   X,
 } from 'lucide-react';
 import { firebaseConfig } from '../lib/firebase';
@@ -24,9 +29,21 @@ import {
   formatDateId,
   normalizeBucketSlug,
 } from '../lib/formatters';
-import { fetchFileContentBlob, updateOwnDisplayName } from '../services/firestoreService';
+import {
+  adminSetUserRole,
+  fetchFileContentBlob,
+  isBootstrapAdminEmail,
+  subscribeAllUsers,
+  updateOwnDisplayName,
+} from '../services/firestoreService';
 import { getStorageFileUrl } from '../services/storageApi';
-import type { BucketCategory, StorageClassType, StorageFile, UserProfile } from '../types/storage';
+import type {
+  BucketCategory,
+  StorageClassType,
+  StorageFile,
+  UserProfile,
+  UserRole,
+} from '../types/storage';
 import { SpaceScene3D } from './SpaceScene3D';
 
 interface CreateBucketModalProps {
@@ -67,7 +84,7 @@ export function CreateBucketModal({ open, onClose, onSubmit }: CreateBucketModal
     try {
       await onSubmit({
         name: normalizedSlug,
-        description: description.trim() || 'Bucket penyimpanan pribadi.',
+        description: description.trim() || 'Bucket penyimpanan dokumen proyek.',
         category,
         storageClass,
         region,
@@ -544,7 +561,9 @@ const STORAGE_RULES_SNIPPET = `rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     match /vault/{userId}/{allPaths=**} {
-      allow read, delete: if request.auth != null
+      allow read: if request.auth != null
+        && request.auth.token.email_verified == true;
+      allow delete: if request.auth != null
         && request.auth.token.email_verified == true
         && request.auth.uid == userId;
       allow create, update: if request.auth != null
@@ -761,7 +780,7 @@ export function ProfileModal({ open, userProfile, onClose, onUpdated }: ProfileM
           <div className="flex items-center gap-2.5">
             <UserCheck className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
             <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-              Akun & Privasi Ruang Pribadi
+              Profil & Hak Akses Akun
             </h2>
           </div>
           <button
@@ -773,20 +792,37 @@ export function ProfileModal({ open, userProfile, onClose, onUpdated }: ProfileM
           </button>
         </div>
 
-        <div className="mb-5 p-3.5 rounded-xl bg-slate-50 dark:bg-[#05070E] border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+        <div className="mb-5 p-3.5 rounded-xl bg-slate-50 dark:bg-[#05070E] border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
           <div className="flex items-center justify-between gap-3">
             <span className="text-slate-500 dark:text-slate-400">Email</span>
             <span className="font-mono text-slate-900 dark:text-white truncate">{userProfile.email}</span>
           </div>
-          <div className="flex items-center justify-between gap-3 pt-1 border-t border-slate-200 dark:border-slate-800/80">
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800/80">
             <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-              <Lock className="w-3.5 h-3.5 text-amber-500" />
-              Privasi Data
+              {userProfile.role === 'admin' ? (
+                <Shield className="w-3.5 h-3.5 text-amber-500" />
+              ) : (
+                <Lock className="w-3.5 h-3.5 text-cyan-500" />
+              )}
+              Peran Entitas
             </span>
-            <span className="font-medium text-slate-800 dark:text-slate-200">
-              Terisolasi penuh per akun
+            <span
+              className={`font-semibold ${
+                userProfile.role === 'admin'
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-cyan-700 dark:text-cyan-300'
+              }`}
+            >
+              {userProfile.role === 'admin'
+                ? 'Administrator (Kelola Penuh)'
+                : 'Pengguna (Read-Only & Unduh)'}
             </span>
           </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed pt-1 border-t border-slate-200 dark:border-slate-800/80">
+            {userProfile.role === 'admin'
+              ? 'Anda memiliki kendali penuh untuk membuat/menghapus bucket & folder, mengunggah/mengubah/menghapus dokumen, serta mengatur peran pengguna.'
+              : 'Anda memiliki akses membaca, mempratinjau, dan mengunduh dokumen. Perubahan dari Admin akan tersinkronisasi otomatis secara real-time.'}
+          </p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -823,6 +859,312 @@ export function ProfileModal({ open, userProfile, onClose, onUpdated }: ProfileM
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  );
+}
+
+interface RenameFileModalProps {
+  file: StorageFile | null;
+  onClose: () => void;
+  onSubmit: (file: StorageFile, newName: string) => Promise<void>;
+}
+
+export function RenameFileModal({ file, onClose, onSubmit }: RenameFileModalProps) {
+  const [name, setName] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (file) {
+      setName(file.name);
+      setError(null);
+    }
+  }, [file]);
+
+  if (!file) return null;
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const trimmed = name.trim();
+    if (trimmed.length < 2) {
+      setError('Nama dokumen minimal 2 karakter.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await onSubmit(file, trimmed);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengubah nama file.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm">
+      <div className="w-full max-w-md bg-white dark:bg-[#0B101D] border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
+        <div className="flex items-center justify-between gap-4 mb-4">
+          <div className="flex items-center gap-2.5">
+            <Pencil className="w-4 h-4 text-amber-500" />
+            <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+              Ubah Nama Dokumen
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+              Nama File Baru
+            </label>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              maxLength={200}
+              required
+              autoFocus
+              className="w-full px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-[#05070E] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-cyan-500"
+            />
+          </div>
+
+          {error && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
+
+          <div className="flex items-center justify-end gap-3 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-4 py-2 text-sm font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+            >
+              {saving ? 'Menyimpan...' : 'Simpan Nama'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+interface AdminUsersModalProps {
+  open: boolean;
+  currentAdminUid: string;
+  onClose: () => void;
+  onNotify: (tone: 'success' | 'error' | 'info', text: string) => void;
+}
+
+export function AdminUsersModal({
+  open,
+  currentAdminUid,
+  onClose,
+  onNotify,
+}: AdminUsersModalProps) {
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [updatingUid, setUpdatingUid] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setLoading(true);
+    setError(null);
+    const unsub = subscribeAllUsers(
+      (list) => {
+        setUsers(list);
+        setLoading(false);
+      },
+      (err) => {
+        setError(err instanceof Error ? err.message : 'Gagal memuat daftar akun.');
+        setLoading(false);
+      }
+    );
+    return unsub;
+  }, [open]);
+
+  const filteredUsers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return users;
+    return users.filter(
+      (u) => u.displayName.toLowerCase().includes(q) || u.email.toLowerCase().includes(q)
+    );
+  }, [users, search]);
+
+  const adminCount = useMemo(() => users.filter((u) => u.role === 'admin').length, [users]);
+  const penggunaCount = useMemo(
+    () => users.filter((u) => u.role === 'pengguna').length,
+    [users]
+  );
+
+  if (!open) return null;
+
+  const handleRoleToggle = async (target: UserProfile, nextRole: UserRole) => {
+    setUpdatingUid(target.uid);
+    setError(null);
+    try {
+      await adminSetUserRole({
+        adminUid: currentAdminUid,
+        targetUser: target,
+        role: nextRole,
+      });
+      onNotify(
+        'success',
+        `Peran "${target.displayName}" diubah menjadi ${
+          nextRole === 'admin' ? 'Administrator' : 'Pengguna (Read-Only)'
+        }.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengubah peran pengguna.';
+      setError(msg);
+      onNotify('error', msg);
+    } finally {
+      setUpdatingUid(null);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm">
+      <div className="w-full max-w-2xl bg-white dark:bg-[#0B101D] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 max-h-[90vh] flex flex-col">
+        <div className="flex items-center justify-between gap-4 mb-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/35 flex items-center justify-center text-amber-600 dark:text-amber-400 shrink-0">
+              <Users className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900 dark:text-white truncate">
+                Kelola Akun Admin & Pengguna
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                {adminCount} Admin · {penggunaCount} Pengguna (Read-Only & Unduh)
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="relative mb-4">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Cari nama atau email akun..."
+            className="w-full pl-10 pr-4 py-2 text-sm bg-slate-50 dark:bg-[#05070E] border border-slate-200 dark:border-slate-800 rounded-xl text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
+          />
+        </div>
+
+        {error && (
+          <div className="mb-3 p-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80 border border-slate-200 dark:border-slate-800 rounded-xl">
+          {loading ? (
+            <div className="p-8 flex items-center justify-center gap-2 text-sm text-slate-500">
+              <Loader2 className="w-4 h-4 animate-spin text-amber-500" />
+              <span>Memuat daftar akun...</span>
+            </div>
+          ) : filteredUsers.length === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+              Tidak ada akun yang sesuai pencarian.
+            </div>
+          ) : (
+            filteredUsers.map((u) => {
+              const isSelf = u.uid === currentAdminUid;
+              const isRootAdmin = isBootstrapAdminEmail(u.email);
+              const locked = isSelf || isRootAdmin;
+              const busy = updatingUid === u.uid;
+
+              return (
+                <div
+                  key={u.uid}
+                  className="p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#0B101D]"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        {u.displayName}
+                      </span>
+                      <span
+                        className={`text-[11px] font-mono px-2 py-0.5 rounded-md border ${
+                          u.role === 'admin'
+                            ? 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/15 border-amber-200 dark:border-amber-500/35'
+                            : 'text-cyan-700 dark:text-cyan-300 bg-cyan-50 dark:bg-cyan-500/10 border-cyan-200 dark:border-cyan-500/30'
+                        }`}
+                      >
+                        {u.role === 'admin' ? 'Admin' : 'Pengguna'}
+                      </span>
+                    </div>
+                    <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {u.email}
+                    </p>
+                  </div>
+
+                  <div className="shrink-0">
+                    {locked ? (
+                      <span className="inline-block text-[11px] font-mono text-slate-400 dark:text-slate-500 px-2.5 py-1.5 border border-slate-200 dark:border-slate-800 rounded-lg">
+                        {isRootAdmin ? 'Admin Utama' : 'Akun Anda'}
+                      </span>
+                    ) : u.role === 'pengguna' ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRoleToggle(u, 'admin')}
+                        className="w-full sm:w-auto px-3 py-1.5 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        {busy ? 'Memproses...' : 'Jadikan Admin'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRoleToggle(u, 'pengguna')}
+                        className="w-full sm:w-auto px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        {busy ? 'Memproses...' : 'Turunkan ke Pengguna'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="flex items-center justify-end pt-4">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+          >
+            Tutup
+          </button>
+        </div>
       </div>
     </div>
   );

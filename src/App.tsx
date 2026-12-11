@@ -14,7 +14,7 @@ import { AuthGateway, type EmailRegisterInput } from './components/AuthGateway';
 import { BucketDashboard } from './components/BucketDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { auth, googleProvider } from './lib/firebase';
-import { ensureUserWorkspace } from './services/firestoreService';
+import { ensureUserWorkspace, subscribeUserProfile } from './services/firestoreService';
 import type { UserProfile } from './types/storage';
 
 const THEME_STORAGE_KEY = 'cbs-theme-preference';
@@ -118,6 +118,16 @@ export default function App() {
     return unsubscribe;
   }, [hydrateWorkspace]);
 
+  useEffect(() => {
+    if (!user || !user.emailVerified) return;
+    const unsub = subscribeUserProfile(user.uid, (liveProfile) => {
+      if (liveProfile) {
+        setUserProfile(liveProfile);
+      }
+    });
+    return unsub;
+  }, [user]);
+
   const handleGoogleSignIn = async () => {
     setAuthError(null);
     try {
@@ -219,7 +229,7 @@ export default function App() {
                 Verifikasi Email Anda
               </h1>
               <p className="text-sm text-slate-600 dark:text-slate-400 mt-1.5 leading-relaxed">
-                Akun <span className="font-mono text-slate-900 dark:text-cyan-300">{user.email}</span> perlu diverifikasi terlebih dahulu untuk mengaktifkan ruang bucket pribadi Anda.
+                Akun <span className="font-mono text-slate-900 dark:text-cyan-300">{user.email}</span> perlu diverifikasi terlebih dahulu sebelum mengakses portal penyimpanan dokumen.
               </p>
             </div>
 

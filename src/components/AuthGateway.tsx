@@ -185,13 +185,13 @@ export function AuthGateway({
           <div className="lg:col-span-5 relative overflow-hidden flex flex-col justify-between bg-white dark:bg-[#0B101D] border border-slate-200 dark:border-slate-800/90 rounded-2xl p-6 sm:p-8">
             <div className="relative z-10">
               <p className="text-xs font-mono uppercase tracking-[0.16em] text-cyan-700 dark:text-cyan-400 mb-3">
-                Orbital Data Vault · Privasi Per Akun
+                Admin Command · Pengguna Read-Only Real-Time
               </p>
               <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white leading-[1.15] text-balance mb-3">
-                Penyimpanan bucket pribadi berarsitektur orbital.
+                Pusat arsip orbital terkelola Admin & sinkron real-time.
               </h1>
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed mb-5">
-                Masuk cepat menggunakan Akun Google atau daftar dengan Email & Kata Sandi. Setiap akun memiliki ruang bucket terisolasi penuh.
+                Admin mengelola seluruh bucket, folder, dan dokumen. Pengguna memiliki akses baca, pratinjau, dan unduh dokumen yang langsung terbarui otomatis secara real-time.
               </p>
 
               {/* Auth Mode Switcher */}
@@ -368,15 +368,15 @@ export function AuthGateway({
             <div className="relative z-10 mt-6 pt-5 border-t border-slate-200 dark:border-slate-800 grid grid-cols-3 gap-3">
               <div>
                 <p className="font-mono text-lg sm:text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
-                  05<span className="text-[10px] font-mono uppercase text-cyan-600 dark:text-cyan-400 ml-1">Sector</span>
+                  02<span className="text-[10px] font-mono uppercase text-amber-600 dark:text-amber-400 ml-1">Peran</span>
                 </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Bucket Default</p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Admin & Pengguna</p>
               </div>
               <div>
                 <p className="font-mono text-lg sm:text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
-                  100<span className="text-[10px] font-mono uppercase text-amber-600 dark:text-amber-400 ml-1">%</span>
+                  Live<span className="text-[10px] font-mono uppercase text-cyan-600 dark:text-cyan-400 ml-1">Sync</span>
                 </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Privasi Akun</p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Update Real-Time</p>
               </div>
               <div>
                 <p className="font-mono text-lg sm:text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
@@ -393,14 +393,14 @@ export function AuthGateway({
 
             <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#040711]/95 via-[#040711]/55 to-transparent p-6 sm:p-8">
               <p className="text-xs font-mono tracking-wider uppercase text-cyan-300 mb-1.5">
-                Firebase Auth · Firestore · Firebase Storage
+                Firebase Auth · Firestore Real-Time · Cloud Vault
               </p>
               <p className="font-display text-lg sm:text-xl font-semibold text-white max-w-lg text-balance leading-snug mb-2.5">
-                Arsip pribadi Anda mengorbit aman di ruang khusus akun sendiri—tidak dapat diakses akun lain.
+                Kelola dokumen terpusat di tangan Admin dan distribusikan langsung secara real-time ke seluruh Pengguna.
               </p>
               <div className="flex items-center gap-2 text-xs text-slate-300 font-mono">
                 <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>Isolasi ketat berbasis UID Firebase & Storage Rules</span>
+                <span>Proteksi RBAC Firestore Rules · Pengguna Read-Only & Unduh</span>
               </div>
             </div>
           </div>
@@ -409,10 +409,10 @@ export function AuthGateway({
         <section id="buckets" className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-              Lima Sektor Bucket Default
+              Lima Sektor Bucket Utama
             </h2>
             <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-              Terbuat otomatis secara privat saat Anda masuk
+              Dikelola Admin & langsung tersinkron ke seluruh Pengguna
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
@@ -453,10 +453,10 @@ export function AuthGateway({
               <ImageIcon className="w-5 h-5 text-amber-500 dark:text-amber-400" />
             </div>
             <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-1.5">
-              Validasi Dokumen & Gambar
+              Kendali Penuh Admin
             </h3>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              Mendukung PDF, DOCX, XLSX, dan JPG dengan verifikasi tanda tangan biner file sebelum disimpan ke Firebase Storage.
+              Admin mengelola bucket, struktur folder, unggah/ubah/hapus dokumen (PDF, DOCX, XLSX, JPG), serta mengatur peran akun pengguna.
             </p>
           </div>
 
@@ -465,10 +465,10 @@ export function AuthGateway({
               <Database className="w-5 h-5" />
             </div>
             <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-1.5">
-              100% Backend Firebase
+              Portal Baca & Unduh Real-Time
             </h3>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              Tanpa perlu server Google Cloud Run atau billing GCS. Seluruh autentikasi, metadata, dan file langsung dikelola oleh Firebase.
+              Pengguna hanya dapat membaca, pratinjau, dan mengunduh dokumen. Setiap pembaruan Admin langsung tampil otomatis tanpa refresh.
             </p>
           </div>
 
@@ -483,7 +483,7 @@ export function AuthGateway({
               Siap GitHub & Vercel
             </h3>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              Arsitektur React SPA murni yang langsung berjalan mulus di Vercel dan GitHub sambil menjaga isolasi data ketat per akun.
+              Arsitektur React SPA 100% Firebase dengan tata letak responsif di desktop, tablet, dan smartphone untuk kedua entitas.
             </p>
           </div>
         </section>

@@ -4,13 +4,14 @@ import {
   Briefcase,
   FolderKanban,
   GraduationCap,
-  Lock,
   Orbit,
   Plus,
   RefreshCw,
   Rocket,
   Server,
+  Shield,
   Trash2,
+  UserCog,
   Users,
   X,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ interface SidebarProps {
   onRequestDeleteBucket: (bucket: StorageBucket) => void;
   onRestoreDefaults: () => void;
   restoringDefaults: boolean;
+  onOpenAdminUsers: () => void;
   onOpenInfraModal: () => void;
   onOpenSpaceModal: () => void;
   onOpenProfileModal: () => void;
@@ -70,23 +72,29 @@ export function Sidebar({
   onRequestDeleteBucket,
   onRestoreDefaults,
   restoringDefaults,
+  onOpenAdminUsers,
   onOpenInfraModal,
   onOpenSpaceModal,
   onOpenProfileModal,
   onSignOut,
 }: SidebarProps) {
-  const quotaBytes = 1024 * 1024 * 1024; // 1 GB orbital gauge reference
+  const quotaBytes = 1024 * 1024 * 1024;
 
   const sidebarBody = (
     <div className="h-full flex flex-col bg-white dark:bg-[#070B14] border-r border-slate-200 dark:border-slate-800/90 w-[280px]">
       <div className="h-16 px-5 border-b border-slate-200 dark:border-slate-800/90 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-slate-900 dark:bg-cyan-500/15 border border-slate-700 dark:border-cyan-400/40 text-cyan-400 flex items-center justify-center shrink-0">
+          <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-500 flex items-center justify-center shrink-0">
             <Orbit className="w-4 h-4" />
           </div>
-          <span className="font-display text-sm font-semibold tracking-tight text-slate-900 dark:text-white truncate">
-            Cloud Bucket Storage
-          </span>
+          <div className="min-w-0">
+            <span className="block font-display text-sm font-semibold tracking-tight text-slate-900 dark:text-white truncate">
+              Admin Command
+            </span>
+            <span className="block text-[10px] font-mono uppercase tracking-wider text-amber-600 dark:text-amber-400">
+              Pusat Kontrol Proyek
+            </span>
+          </div>
         </div>
         <button
           type="button"
@@ -98,7 +106,7 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Account Privacy Card */}
+      {/* Admin Identity Card */}
       <div className="px-4 pt-3.5 pb-2">
         <button
           type="button"
@@ -106,18 +114,20 @@ export function Sidebar({
             onOpenProfileModal();
             onCloseMobile();
           }}
-          className="w-full text-left rounded-xl bg-slate-50 dark:bg-[#0B101D] border border-slate-200 dark:border-slate-800 hover:border-cyan-500/50 p-3 transition-colors"
+          className="w-full text-left rounded-xl bg-amber-50/70 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 hover:border-amber-400 p-3 transition-colors"
         >
-          <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-            {userProfile.displayName}
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+              {userProfile.displayName}
+            </p>
+            <Shield className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+          </div>
           <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
             {userProfile.email}
           </p>
-          <div className="flex items-center gap-1.5 text-[11px] text-cyan-700 dark:text-cyan-300 mt-1.5">
-            <Lock className="w-3 h-3 text-amber-500 shrink-0" />
-            <span className="truncate">Ruang Pribadi Terisolasi</span>
-          </div>
+          <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300 mt-1.5 truncate">
+            Administrator · Kendali Penuh
+          </p>
         </button>
       </div>
 
@@ -125,33 +135,33 @@ export function Sidebar({
       <div className="px-4 pt-1 pb-3 border-b border-slate-200 dark:border-slate-800/80">
         <div className="rounded-xl bg-slate-50 dark:bg-[#0B101D] border border-slate-200 dark:border-slate-800 p-3.5">
           <div className="flex items-center justify-between text-xs mb-2">
-            <span className="text-slate-500 dark:text-slate-400">Terpakai</span>
+            <span className="text-slate-500 dark:text-slate-400">Total Proyek</span>
             <span className="font-mono font-semibold text-slate-900 dark:text-cyan-300 tabular-nums">
               {formatBytes(totalBytes)} / 1 GB
             </span>
           </div>
           <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-amber-400 transition-all duration-300"
+              className="h-full rounded-full bg-gradient-to-r from-amber-400 to-cyan-400 transition-all duration-300"
               style={{
                 width: `${Math.min(100, Math.max(totalBytes > 0 ? 8 : 0, (totalBytes / quotaBytes) * 100))}%`,
               }}
             />
           </div>
           <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-2 tabular-nums">
-            {buckets.length} bucket · Firebase Storage
+            {buckets.length} bucket · Sinkron ke Pengguna
           </p>
         </div>
       </div>
 
       <div className="px-4 pt-4 pb-2 flex items-center justify-between gap-2">
         <span className="text-xs font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          Sektor Bucket
+          Kelola Bucket
         </span>
         <button
           type="button"
           onClick={onOpenCreateBucket}
-          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-cyan-700 dark:text-cyan-300 bg-cyan-50 dark:bg-cyan-500/10 hover:bg-cyan-100 dark:hover:bg-cyan-500/20 border border-cyan-200 dark:border-cyan-500/30 rounded-md transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-md transition-colors whitespace-nowrap shrink-0"
         >
           <Plus className="w-3.5 h-3.5" />
           Buat Bucket
@@ -170,7 +180,7 @@ export function Sidebar({
               key={bucket.id}
               className={`group flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 transition-colors border ${
                 isActive
-                  ? 'bg-slate-900 dark:bg-cyan-500/12 text-white border-slate-800 dark:border-cyan-400/45'
+                  ? 'bg-slate-900 dark:bg-amber-500/12 text-white border-slate-800 dark:border-amber-400/50'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/50 border-transparent'
               }`}
             >
@@ -185,7 +195,7 @@ export function Sidebar({
                 <div
                   className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border ${
                     isActive
-                      ? 'bg-cyan-500/20 border-cyan-400/40 text-cyan-300'
+                      ? 'bg-amber-500/20 border-amber-400/40 text-amber-300'
                       : 'bg-slate-100 dark:bg-[#0E1525] border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400'
                   }`}
                 >
@@ -195,7 +205,7 @@ export function Sidebar({
                   <div className="font-mono text-xs font-semibold truncate">{bucket.name}</div>
                   <div
                     className={`text-[11px] truncate tabular-nums ${
-                      isActive ? 'text-cyan-200/80' : 'text-slate-500 dark:text-slate-400'
+                      isActive ? 'text-amber-200/80' : 'text-slate-500 dark:text-slate-400'
                     }`}
                   >
                     {count} file · {formatBytes(bBytes)}
@@ -213,7 +223,7 @@ export function Sidebar({
                 aria-label={`Hapus bucket ${bucket.name}`}
                 className={`p-1.5 rounded-md opacity-70 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 transition-opacity shrink-0 ${
                   isActive
-                    ? 'hover:bg-white/10 text-cyan-100'
+                    ? 'hover:bg-white/10 text-amber-100'
                     : 'hover:bg-red-50 dark:hover:bg-red-950/60 text-slate-400 hover:text-red-600 dark:hover:text-red-400'
                 }`}
               >
@@ -236,6 +246,20 @@ export function Sidebar({
             Pulihkan {missingDefaultCount} Bucket Default
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenAdminUsers();
+            onCloseMobile();
+          }}
+          className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-xs font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 hover:bg-amber-100 dark:hover:bg-amber-500/20 border border-amber-200 dark:border-amber-500/30 rounded-lg transition-colors whitespace-nowrap"
+        >
+          <span className="flex items-center gap-2">
+            <UserCog className="w-3.5 h-3.5" />
+            <span>Kelola Akun Pengguna</span>
+          </span>
+        </button>
 
         <button
           type="button"

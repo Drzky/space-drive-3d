@@ -6,16 +6,18 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
-  where,
   writeBatch,
   type Timestamp,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  BOOTSTRAP_ADMIN_EMAIL,
   DEFAULT_INSTITUTION_BUCKETS,
   type AllowedExtension,
   type BucketCategory,
@@ -24,6 +26,7 @@ import {
   type StorageFile,
   type StorageFolder,
   type UserProfile,
+  type UserRole,
 } from '../types/storage';
 import {
   base64ChunksToBlob,
@@ -44,52 +47,154 @@ function toMillis(ts: unknown): number {
   return Date.now();
 }
 
-export function buildBucketDocId(uid: string, slug: string): string {
-  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 14);
-  const safeSlug = slug.replace(/[^a-z0-9-]/g, '-').slice(0, 63);
-  return `${safeUid}-${safeSlug}`.slice(0, 120);
+export function isBootstrapAdminEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL;
+}
+
+export function buildBucketDocId(slug: string): string {
+  return slug.replace(/[^a-z0-9-]/g, '-').slice(0, 63);
+}
+
+function mapUserProfileDoc(id: string, data: Record<string, unknown>): UserProfile {
+  const email = String(data.email || '');
+  const rawRole = data.role === 'admin' || data.role === 'pengguna' ? data.role : 'pengguna';
+  const effectiveRole: UserRole = isBootstrapAdminEmail(email) ? 'admin' : rawRole;
+  return {
+    uid: String(data.uid || id),
+    email,
+    displayName: String(data.displayName || email.split('@')[0] || 'Pengguna'),
+    role: effectiveRole,
+    createdAtMs: toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
+function mapBucketDoc(id: string, data: Record<string, unknown>): StorageBucket {
+  return {
+    id,
+    name: String(data.name),
+    description: String(data.description || ''),
+    category: (data.category as BucketCategory) || 'kustom',
+    storageClass: (data.storageClass as StorageClassType) || 'STANDARD',
+    region: String(data.region || 'asia-southeast2'),
+    isDefault: Boolean(data.isDefault),
+    ownerId: String(data.ownerId || ''),
+    createdAtMs: toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
+function sortBuckets(items: StorageBucket[]): StorageBucket[] {
+  const defaultOrder = new Map(DEFAULT_INSTITUTION_BUCKETS.map((b, idx) => [b.name, idx]));
+  return [...items].sort((a, b) => {
+    const oa = defaultOrder.get(a.name);
+    const ob = defaultOrder.get(b.name);
+    if (oa !== undefined && ob !== undefined) return oa - ob;
+    if (oa !== undefined) return -1;
+    if (ob !== undefined) return 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function mapFolderDoc(id: string, data: Record<string, unknown>): StorageFolder {
+  return {
+    id,
+    bucketId: String(data.bucketId),
+    parentId: String(data.parentId),
+    name: String(data.name),
+    path: String(data.path),
+    ownerId: String(data.ownerId || ''),
+    createdAtMs: toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
+function mapFileDoc(id: string, data: Record<string, unknown>): StorageFile {
+  const provider: 'firebase-storage' | 'firestore-vault' =
+    data.storageProvider === 'firestore-vault' ? 'firestore-vault' : 'firebase-storage';
+  return {
+    id,
+    bucketId: String(data.bucketId),
+    bucketName: String(data.bucketName),
+    folderId: String(data.folderId),
+    folderPath: String(data.folderPath || ''),
+    name: String(data.name),
+    nameLower: String(data.nameLower),
+    extension: data.extension as AllowedExtension,
+    mimeType: String(data.mimeType),
+    sizeBytes: Number(data.sizeBytes || 0),
+    storagePath: String(data.storagePath || data.gcsObjectKey || ''),
+    storageBucket: String(data.storageBucket || data.gcsBucket || ''),
+    storageProvider: provider,
+    ownerId: String(data.ownerId || ''),
+    uploaderName: String(data.uploaderName || 'Admin'),
+    createdAtMs: toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
 }
 
 export async function ensureUserWorkspace(user: User): Promise<UserProfile> {
   const userPath = `users/${user.uid}`;
   const cleanEmail = (user.email || `${user.uid}@firebase.local`).trim().slice(0, 160);
   const cleanName = (user.displayName || cleanEmail.split('@')[0] || 'Pengguna').trim().slice(0, 120);
+  const bootstrapAdmin = isBootstrapAdminEmail(cleanEmail);
 
   try {
     const userRef = doc(db, 'users', user.uid);
     const snap = await getDoc(userRef);
     const data = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
-    const alreadySeeded = Boolean(data?.seededDefaultBuckets);
+
+    let resolvedRole: UserRole = 'pengguna';
+    if (bootstrapAdmin) {
+      resolvedRole = 'admin';
+    } else if (data?.role === 'admin' || data?.role === 'pengguna') {
+      resolvedRole = data.role;
+    } else {
+      const markerSnap = await getDoc(doc(db, 'admins', user.uid));
+      if (markerSnap.exists()) {
+        resolvedRole = 'admin';
+      }
+    }
 
     const hasLegacyFields = Boolean(
-      data && ('role' in data || 'status' in data || 'department' in data || 'identityNumber' in data)
+      data &&
+        ('seededDefaultBuckets' in data ||
+          'status' in data ||
+          'department' in data ||
+          'identityNumber' in data)
     );
+    const needsRoleFix = !data || data.role !== resolvedRole || !data.email;
 
-    if (!snap.exists() || !alreadySeeded || hasLegacyFields) {
-      const batch = writeBatch(db);
-      if (!snap.exists()) {
-        batch.set(userRef, {
+    if (!snap.exists() || hasLegacyFields || needsRoleFix) {
+      await setDoc(userRef, {
+        uid: user.uid,
+        email: String(data?.email || cleanEmail),
+        displayName: String(data?.displayName || cleanName),
+        role: resolvedRole,
+        createdAt: data?.createdAt || serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (bootstrapAdmin) {
+      const markerRef = doc(db, 'admins', user.uid);
+      const markerSnap = await getDoc(markerRef);
+      if (!markerSnap.exists()) {
+        await setDoc(markerRef, {
           uid: user.uid,
           email: cleanEmail,
-          displayName: cleanName,
-          seededDefaultBuckets: true,
+          assignedBy: user.uid,
           createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(userRef, {
-          uid: user.uid,
-          email: String(data?.email || cleanEmail),
-          displayName: String(data?.displayName || cleanName),
-          seededDefaultBuckets: true,
-          createdAt: data?.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
         });
       }
+    }
 
-      if (!alreadySeeded) {
+    if (resolvedRole === 'admin') {
+      const existingBucketsSnap = await getDocs(query(collection(db, 'buckets'), limit(1)));
+      if (existingBucketsSnap.empty) {
+        const batch = writeBatch(db);
         for (const tmpl of DEFAULT_INSTITUTION_BUCKETS) {
-          const bucketId = buildBucketDocId(user.uid, tmpl.name);
+          const bucketId = buildBucketDocId(tmpl.name);
           batch.set(doc(db, 'buckets', bucketId), {
             name: tmpl.name,
             description: tmpl.description,
@@ -102,27 +207,111 @@ export async function ensureUserWorkspace(user: User): Promise<UserProfile> {
             updatedAt: serverTimestamp(),
           });
         }
+        await batch.commit();
       }
-
-      await batch.commit();
-      return {
-        uid: user.uid,
-        email: String(data?.email || cleanEmail),
-        displayName: String(data?.displayName || cleanName),
-        seededDefaultBuckets: true,
-        createdAtMs: data ? toMillis(data.createdAt) : Date.now(),
-        updatedAtMs: Date.now(),
-      };
     }
 
     return {
-      uid: String(data?.uid || user.uid),
+      uid: user.uid,
       email: String(data?.email || cleanEmail),
       displayName: String(data?.displayName || cleanName),
-      seededDefaultBuckets: true,
-      createdAtMs: toMillis(data?.createdAt),
-      updatedAtMs: toMillis(data?.updatedAt),
+      role: resolvedRole,
+      createdAtMs: data ? toMillis(data.createdAt) : Date.now(),
+      updatedAtMs: Date.now(),
     };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, userPath);
+  }
+}
+
+export function subscribeUserProfile(
+  uid: string,
+  onChange: (profile: UserProfile | null) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange(null);
+        return;
+      }
+      onChange(mapUserProfileDoc(snap.id, snap.data() as Record<string, unknown>));
+    },
+    (err) => {
+      console.error('subscribeUserProfile error:', err);
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeAllUsers(
+  onChange: (users: UserProfile[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const q = query(collection(db, 'users'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapUserProfileDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => {
+          if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
+          return a.displayName.localeCompare(b.displayName);
+        });
+      onChange(list);
+    },
+    (err) => {
+      console.error('subscribeAllUsers error:', err);
+      onError?.(err);
+    }
+  );
+}
+
+export async function adminSetUserRole(params: {
+  adminUid: string;
+  targetUser: UserProfile;
+  role: UserRole;
+}): Promise<void> {
+  if (params.targetUser.uid === params.adminUid) {
+    throw new Error('Anda tidak dapat mengubah peran akun Anda sendiri.');
+  }
+  if (isBootstrapAdminEmail(params.targetUser.email) && params.role !== 'admin') {
+    throw new Error('Akun Administrator Utama tidak dapat diturunkan ke Pengguna.');
+  }
+
+  const userPath = `users/${params.targetUser.uid}`;
+  try {
+    const userRef = doc(db, 'users', params.targetUser.uid);
+    const snap = await getDoc(userRef);
+    const data = snap.exists() ? (snap.data() as Record<string, unknown>) : {};
+
+    await setDoc(userRef, {
+      uid: params.targetUser.uid,
+      email: String(data.email || params.targetUser.email),
+      displayName: String(data.displayName || params.targetUser.displayName),
+      role: params.role,
+      createdAt: data.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const markerRef = doc(db, 'admins', params.targetUser.uid);
+    if (params.role === 'admin') {
+      const markerSnap = await getDoc(markerRef);
+      if (!markerSnap.exists()) {
+        await setDoc(markerRef, {
+          uid: params.targetUser.uid,
+          email: String(data.email || params.targetUser.email),
+          assignedBy: params.adminUid,
+          createdAt: serverTimestamp(),
+        });
+      }
+    } else {
+      const markerSnap = await getDoc(markerRef);
+      if (markerSnap.exists()) {
+        await deleteDoc(markerRef);
+      }
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, userPath);
   }
@@ -143,6 +332,67 @@ export async function updateOwnDisplayName(params: {
   }
 }
 
+export function subscribeAllBuckets(
+  onChange: (buckets: StorageBucket[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const q = query(collection(db, 'buckets'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => mapBucketDoc(d.id, d.data() as Record<string, unknown>));
+      onChange(sortBuckets(items));
+    },
+    (err) => {
+      console.error('subscribeAllBuckets error:', err);
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeBucketContents(
+  bucketId: string,
+  onFolders: (folders: StorageFolder[]) => void,
+  onFiles: (files: StorageFile[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const foldersQ = query(collection(db, 'buckets', bucketId, 'folders'), limit(500));
+  const filesQ = query(collection(db, 'buckets', bucketId, 'files'), limit(500));
+
+  const unsubFolders = onSnapshot(
+    foldersQ,
+    (snap) => {
+      const folders = snap.docs
+        .map((d) => mapFolderDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      onFolders(folders);
+    },
+    (err) => {
+      console.error(`subscribeBucketContents(folders:${bucketId}) error:`, err);
+      onError?.(err);
+    }
+  );
+
+  const unsubFiles = onSnapshot(
+    filesQ,
+    (snap) => {
+      const files = snap.docs
+        .map((d) => mapFileDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onFiles(files);
+    },
+    (err) => {
+      console.error(`subscribeBucketContents(files:${bucketId}) error:`, err);
+      onError?.(err);
+    }
+  );
+
+  return () => {
+    unsubFolders();
+    unsubFiles();
+  };
+}
+
 export async function restoreMissingDefaultBuckets(
   uid: string,
   existingBuckets: StorageBucket[]
@@ -154,7 +404,7 @@ export async function restoreMissingDefaultBuckets(
   try {
     const batch = writeBatch(db);
     for (const tmpl of missing) {
-      const bucketId = buildBucketDocId(uid, tmpl.name);
+      const bucketId = buildBucketDocId(tmpl.name);
       batch.set(doc(db, 'buckets', bucketId), {
         name: tmpl.name,
         description: tmpl.description,
@@ -174,38 +424,12 @@ export async function restoreMissingDefaultBuckets(
   }
 }
 
-export async function listUserBuckets(uid: string): Promise<StorageBucket[]> {
+export async function listAllBuckets(): Promise<StorageBucket[]> {
   try {
-    const q = query(collection(db, 'buckets'), where('ownerId', '==', uid), limit(50));
+    const q = query(collection(db, 'buckets'), limit(100));
     const snap = await getDocs(q);
-    const items: StorageBucket[] = snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        name: String(data.name),
-        description: String(data.description || ''),
-        category: (data.category as BucketCategory) || 'kustom',
-        storageClass: (data.storageClass as StorageClassType) || 'STANDARD',
-        region: String(data.region || 'asia-southeast2'),
-        isDefault: Boolean(data.isDefault),
-        ownerId: String(data.ownerId),
-        createdAtMs: toMillis(data.createdAt),
-        updatedAtMs: toMillis(data.updatedAt),
-      };
-    });
-
-    const defaultOrder = new Map(
-      DEFAULT_INSTITUTION_BUCKETS.map((b, idx) => [b.name, idx])
-    );
-    items.sort((a, b) => {
-      const oa = defaultOrder.get(a.name);
-      const ob = defaultOrder.get(b.name);
-      if (oa !== undefined && ob !== undefined) return oa - ob;
-      if (oa !== undefined) return -1;
-      if (ob !== undefined) return 1;
-      return a.name.localeCompare(b.name);
-    });
-    return items;
+    const items = snap.docs.map((d) => mapBucketDoc(d.id, d.data() as Record<string, unknown>));
+    return sortBuckets(items);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'buckets');
   }
@@ -219,7 +443,7 @@ export async function createBucket(params: {
   storageClass: StorageClassType;
   region: string;
 }): Promise<StorageBucket> {
-  const bucketId = buildBucketDocId(params.uid, params.name);
+  const bucketId = buildBucketDocId(params.name);
   const path = `buckets/${bucketId}`;
   try {
     const ref = doc(db, 'buckets', bucketId);
@@ -260,61 +484,26 @@ export async function createBucket(params: {
   }
 }
 
-export async function listBucketFolders(uid: string, bucketId: string): Promise<StorageFolder[]> {
+export async function listBucketFolders(bucketId: string): Promise<StorageFolder[]> {
   const path = `buckets/${bucketId}/folders`;
   try {
-    const q = query(collection(db, 'buckets', bucketId, 'folders'), where('ownerId', '==', uid), limit(200));
+    const q = query(collection(db, 'buckets', bucketId, 'folders'), limit(500));
     const snap = await getDocs(q);
     return snap.docs
-      .map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          bucketId: String(data.bucketId),
-          parentId: String(data.parentId),
-          name: String(data.name),
-          path: String(data.path),
-          ownerId: String(data.ownerId),
-          createdAtMs: toMillis(data.createdAt),
-          updatedAtMs: toMillis(data.updatedAt),
-        };
-      })
+      .map((d) => mapFolderDoc(d.id, d.data() as Record<string, unknown>))
       .sort((a, b) => a.name.localeCompare(b.name));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
-export async function listBucketFiles(uid: string, bucketId: string): Promise<StorageFile[]> {
+export async function listBucketFiles(bucketId: string): Promise<StorageFile[]> {
   const path = `buckets/${bucketId}/files`;
   try {
-    const q = query(collection(db, 'buckets', bucketId, 'files'), where('ownerId', '==', uid), limit(200));
+    const q = query(collection(db, 'buckets', bucketId, 'files'), limit(500));
     const snap = await getDocs(q);
     return snap.docs
-      .map((d) => {
-        const data = d.data();
-        const provider: 'firebase-storage' | 'firestore-vault' =
-          data.storageProvider === 'firestore-vault' ? 'firestore-vault' : 'firebase-storage';
-        return {
-          id: d.id,
-          bucketId: String(data.bucketId),
-          bucketName: String(data.bucketName),
-          folderId: String(data.folderId),
-          folderPath: String(data.folderPath || ''),
-          name: String(data.name),
-          nameLower: String(data.nameLower),
-          extension: data.extension as AllowedExtension,
-          mimeType: String(data.mimeType),
-          sizeBytes: Number(data.sizeBytes || 0),
-          storagePath: String(data.storagePath || data.gcsObjectKey || ''),
-          storageBucket: String(data.storageBucket || data.gcsBucket || ''),
-          storageProvider: provider,
-          ownerId: String(data.ownerId),
-          uploaderName: String(data.uploaderName || 'Pengguna'),
-          createdAtMs: toMillis(data.createdAt),
-          updatedAtMs: toMillis(data.updatedAt),
-        };
-      })
+      .map((d) => mapFileDoc(d.id, d.data() as Record<string, unknown>))
       .sort((a, b) => b.createdAtMs - a.createdAtMs);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -358,6 +547,25 @@ export async function createFolder(params: {
   }
 }
 
+export async function renameFile(params: {
+  bucketId: string;
+  fileId: string;
+  newName: string;
+}): Promise<void> {
+  const trimmed = params.newName.trim().slice(0, 200);
+  if (!trimmed) throw new Error('Nama file tidak boleh kosong.');
+  const docPath = `buckets/${params.bucketId}/files/${params.fileId}`;
+  try {
+    await updateDoc(doc(db, 'buckets', params.bucketId, 'files', params.fileId), {
+      name: trimmed,
+      nameLower: trimmed.toLowerCase(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, docPath);
+  }
+}
+
 export async function uploadAndSaveFile(params: {
   uid: string;
   uploaderName: string;
@@ -388,7 +596,6 @@ export async function uploadAndSaveFile(params: {
     storageBucket = uploaded.storageBucket;
     storageProvider = 'firebase-storage';
   } catch (storageErr) {
-    // Fallback cleanly to private per-account Firestore Vault if Firebase Storage isn't activated yet (404 / Spark plan)
     if (validated.sizeBytes > FIRESTORE_VAULT_MAX_BYTES) {
       throw new Error(
         `Firebase Storage belum diaktifkan di Console (maksimal Firestore Vault 8 MB). Aktifkan Storage di Firebase Console untuk file hingga 50 MB. (${storageErr instanceof Error ? storageErr.message : 'Storage unavailable'})`
@@ -509,7 +716,6 @@ export async function fetchFileContentBlob(file: StorageFile): Promise<Blob> {
     try {
       const q = query(
         collection(db, 'buckets', file.bucketId, 'files', file.id, 'chunks'),
-        where('ownerId', '==', file.ownerId),
         limit(50)
       );
       const snap = await getDocs(q);
@@ -538,12 +744,8 @@ export async function fetchFileContentBlob(file: StorageFile): Promise<Blob> {
   return await fetchFirebaseStorageBlob(file.storagePath);
 }
 
-async function deleteFileChunks(bucketId: string, fileId: string, ownerId: string): Promise<void> {
-  const q = query(
-    collection(db, 'buckets', bucketId, 'files', fileId, 'chunks'),
-    where('ownerId', '==', ownerId),
-    limit(50)
-  );
+async function deleteFileChunks(bucketId: string, fileId: string): Promise<void> {
+  const q = query(collection(db, 'buckets', bucketId, 'files', fileId, 'chunks'), limit(50));
   const snap = await getDocs(q);
   if (snap.empty) return;
   const batch = writeBatch(db);
@@ -555,7 +757,7 @@ async function deleteFileChunks(bucketId: string, fileId: string, ownerId: strin
 
 export async function deleteSingleFile(file: StorageFile): Promise<void> {
   if (file.storageProvider === 'firestore-vault' || file.storagePath.startsWith('firestore-vault/')) {
-    await deleteFileChunks(file.bucketId, file.id, file.ownerId);
+    await deleteFileChunks(file.bucketId, file.id);
   } else {
     await deleteStorageObject(file.storagePath);
   }
@@ -590,7 +792,7 @@ export async function deleteFolderCascade(params: {
   const filesToDelete = params.allFiles.filter((file) => targetFolderIds.has(file.folderId));
   for (const file of filesToDelete) {
     if (file.storageProvider === 'firestore-vault' || file.storagePath.startsWith('firestore-vault/')) {
-      await deleteFileChunks(params.bucket.id, file.id, params.uid);
+      await deleteFileChunks(params.bucket.id, file.id);
     } else {
       await deleteStorageObject(file.storagePath);
     }
@@ -613,12 +815,12 @@ export async function deleteFolderCascade(params: {
 }
 
 export async function deleteBucketCascade(uid: string, bucket: StorageBucket): Promise<void> {
-  const folders = await listBucketFolders(uid, bucket.id);
-  const files = await listBucketFiles(uid, bucket.id);
+  const folders = await listBucketFolders(bucket.id);
+  const files = await listBucketFiles(bucket.id);
 
   for (const file of files) {
     if (file.storageProvider === 'firestore-vault' || file.storagePath.startsWith('firestore-vault/')) {
-      await deleteFileChunks(bucket.id, file.id, uid);
+      await deleteFileChunks(bucket.id, file.id);
     } else {
       await deleteStorageObject(file.storagePath);
     }

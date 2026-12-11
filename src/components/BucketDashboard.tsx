@@ -22,13 +22,18 @@ import {
   LogOut,
   Menu,
   Moon,
+  Orbit,
+  Pencil,
   Plus,
+  Radio,
   Rocket,
   Search,
   Server,
+  Shield,
   Sun,
   Trash2,
   Upload,
+  UserCog,
   Users,
   X,
 } from 'lucide-react';
@@ -40,10 +45,10 @@ import {
   deleteFolderCascade,
   deleteSingleFile,
   fetchFileContentBlob,
-  listBucketFiles,
-  listBucketFolders,
-  listUserBuckets,
+  renameFile,
   restoreMissingDefaultBuckets,
+  subscribeAllBuckets,
+  subscribeBucketContents,
   uploadAndSaveFile,
 } from '../services/firestoreService';
 import { getStorageFileUrl } from '../services/storageApi';
@@ -58,12 +63,14 @@ import {
   type UserProfile,
 } from '../types/storage';
 import {
+  AdminUsersModal,
   ConfirmDeleteModal,
   CreateBucketModal,
   CreateFolderModal,
   FilePreviewModal,
   InfraGuideModal,
   ProfileModal,
+  RenameFileModal,
   SpaceObservatoryModal,
 } from './Modals';
 import { Sidebar } from './Sidebar';
@@ -133,6 +140,8 @@ export function BucketDashboard({
   onToggleTheme,
   onSignOut,
 }: BucketDashboardProps) {
+  const isAdmin = userProfile.role === 'admin';
+
   const [buckets, setBuckets] = useState<StorageBucket[]>([]);
   const [activeBucketId, setActiveBucketId] = useState<string | null>(null);
   const [activeFolderId, setActiveFolderId] = useState<string>('root');
@@ -140,7 +149,6 @@ export function BucketDashboard({
   const [foldersByBucket, setFoldersByBucket] = useState<Record<string, StorageFolder[]>>({});
   const [filesByBucket, setFilesByBucket] = useState<Record<string, StorageFile[]>>({});
   const [loadingBuckets, setLoadingBuckets] = useState(true);
-  const [loadingContents, setLoadingContents] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScope>('current');
@@ -150,10 +158,12 @@ export function BucketDashboard({
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [createBucketOpen, setCreateBucketOpen] = useState(false);
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
+  const [adminUsersOpen, setAdminUsersOpen] = useState(false);
   const [infraModalOpen, setInfraModalOpen] = useState(false);
   const [spaceModalOpen, setSpaceModalOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [previewFile, setPreviewFile] = useState<StorageFile | null>(null);
+  const [renameTarget, setRenameTarget] = useState<StorageFile | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
   const [deleting, setDeleting] = useState(false);
   const [restoringDefaults, setRestoringDefaults] = useState(false);
@@ -165,6 +175,8 @@ export function BucketDashboard({
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const syncedBucketsRef = useRef<Set<string>>(new Set());
+  const lastRemoteToastAtRef = useRef<number>(0);
 
   const pushToast = useCallback((tone: ToastMessage['tone'], text: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -174,75 +186,128 @@ export function BucketDashboard({
     }, 4500);
   }, []);
 
-  const loadBucketContents = useCallback(
-    async (bucketId: string) => {
-      setLoadingContents(true);
-      try {
-        const [folders, files] = await Promise.all([
-          listBucketFolders(user.uid, bucketId),
-          listBucketFiles(user.uid, bucketId),
-        ]);
-        setFoldersByBucket((prev) => ({ ...prev, [bucketId]: folders }));
-        setFilesByBucket((prev) => ({ ...prev, [bucketId]: files }));
-      } finally {
-        setLoadingContents(false);
-      }
-    },
-    [user.uid]
-  );
+  const notifyRemoteUpdateForPengguna = useCallback(() => {
+    if (isAdmin) return;
+    const now = Date.now();
+    if (now - lastRemoteToastAtRef.current < 3500) return;
+    lastRemoteToastAtRef.current = now;
+    pushToast('info', 'Pembaruan real-time dari Admin: daftar dokumen diperbarui.');
+  }, [isAdmin, pushToast]);
 
-  const loadAllBucketsData = useCallback(
-    async (bucketList: StorageBucket[]) => {
-      const results = await Promise.all(
-        bucketList.map(async (b) => {
-          const [folders, files] = await Promise.all([
-            listBucketFolders(user.uid, b.id),
-            listBucketFiles(user.uid, b.id),
-          ]);
-          return { id: b.id, folders, files };
-        })
-      );
-      const nextFolders: Record<string, StorageFolder[]> = {};
-      const nextFiles: Record<string, StorageFile[]> = {};
-      for (const item of results) {
-        nextFolders[item.id] = item.folders;
-        nextFiles[item.id] = item.files;
+  // Real-time bucket catalog subscription (shared between Admin & Pengguna)
+  useEffect(() => {
+    setLoadingBuckets(true);
+    let initialSnapshotDone = false;
+
+    const unsub = subscribeAllBuckets(
+      (liveBuckets) => {
+        setBuckets(liveBuckets);
+        setActiveBucketId((prev) => {
+          if (prev && liveBuckets.some((b) => b.id === prev)) return prev;
+          return liveBuckets[0]?.id || null;
+        });
+
+        setFoldersByBucket((prev) => {
+          const validIds = new Set(liveBuckets.map((b) => b.id));
+          const next: Record<string, StorageFolder[]> = {};
+          for (const id of Object.keys(prev)) {
+            if (validIds.has(id)) next[id] = prev[id];
+          }
+          return next;
+        });
+
+        setFilesByBucket((prev) => {
+          const validIds = new Set(liveBuckets.map((b) => b.id));
+          const next: Record<string, StorageFile[]> = {};
+          for (const id of Object.keys(prev)) {
+            if (validIds.has(id)) next[id] = prev[id];
+          }
+          return next;
+        });
+
+        setLoadingBuckets(false);
+        if (initialSnapshotDone) {
+          notifyRemoteUpdateForPengguna();
+        }
+        initialSnapshotDone = true;
+      },
+      (err) => {
+        setLoadingBuckets(false);
+        pushToast('error', err instanceof Error ? err.message : 'Gagal menyinkronkan daftar bucket.');
       }
-      setFoldersByBucket(nextFolders);
-      setFilesByBucket(nextFiles);
-    },
-    [user.uid]
-  );
+    );
+
+    return unsub;
+  }, [notifyRemoteUpdateForPengguna, pushToast]);
+
+  // Real-time folder & file subscriptions for every active bucket
+  const bucketIdsKey = useMemo(() => buckets.map((b) => b.id).join('|'), [buckets]);
 
   useEffect(() => {
-    let active = true;
-    setLoadingBuckets(true);
-
-    (async () => {
-      try {
-        const loadedBuckets = await listUserBuckets(user.uid);
-        if (!active) return;
-
-        setBuckets(loadedBuckets);
-        if (loadedBuckets.length > 0) {
-          setActiveBucketId((prev) =>
-            prev && loadedBuckets.some((b) => b.id === prev) ? prev : loadedBuckets[0].id
-          );
-        }
-        await loadAllBucketsData(loadedBuckets);
-      } catch (err) {
-        if (active) {
-          pushToast('error', err instanceof Error ? err.message : 'Gagal memuat data workspace.');
-        }
-      } finally {
-        if (active) setLoadingBuckets(false);
+    const bucketIds = bucketIdsKey ? bucketIdsKey.split('|') : [];
+    const activeSet = new Set(bucketIds);
+    for (const id of Array.from(syncedBucketsRef.current)) {
+      if (!activeSet.has(id)) {
+        syncedBucketsRef.current.delete(id);
       }
-    })();
+    }
+
+    const unsubs = bucketIds.map((bucketId) => {
+      let folderReady = false;
+      let fileReady = false;
+
+      return subscribeBucketContents(
+        bucketId,
+        (folders) => {
+          setFoldersByBucket((prev) => ({ ...prev, [bucketId]: folders }));
+          if (folderReady && syncedBucketsRef.current.has(bucketId)) {
+            notifyRemoteUpdateForPengguna();
+          }
+          folderReady = true;
+          if (folderReady && fileReady) syncedBucketsRef.current.add(bucketId);
+        },
+        (files) => {
+          setFilesByBucket((prev) => ({ ...prev, [bucketId]: files }));
+          if (fileReady && syncedBucketsRef.current.has(bucketId)) {
+            notifyRemoteUpdateForPengguna();
+          }
+          fileReady = true;
+          if (folderReady && fileReady) syncedBucketsRef.current.add(bucketId);
+        },
+        (err) => {
+          pushToast('error', err instanceof Error ? err.message : 'Sinkronisasi isi bucket terganggu.');
+        }
+      );
+    });
 
     return () => {
-      active = false;
+      for (const unsub of unsubs) {
+        unsub();
+      }
     };
-  }, [user.uid, loadAllBucketsData, pushToast]);
+  }, [bucketIdsKey, notifyRemoteUpdateForPengguna, pushToast]);
+
+  // Reset activeFolderId if Admin deletes the folder Pengguna is currently viewing
+  useEffect(() => {
+    if (!activeBucketId || activeFolderId === 'root') return;
+    const folders = foldersByBucket[activeBucketId];
+    if (!folders) return;
+    if (!folders.some((f) => f.id === activeFolderId)) {
+      setActiveFolderId('root');
+    }
+  }, [activeBucketId, activeFolderId, foldersByBucket]);
+
+  // Close admin-only modals if user is demoted in real time
+  useEffect(() => {
+    if (!isAdmin) {
+      setCreateBucketOpen(false);
+      setCreateFolderOpen(false);
+      setAdminUsersOpen(false);
+      setInfraModalOpen(false);
+      setRenameTarget(null);
+      setDeleteTarget(null);
+    }
+  }, [isAdmin]);
 
   const activeBucket = useMemo(
     () => buckets.find((b) => b.id === activeBucketId) || null,
@@ -368,9 +433,6 @@ export function BucketDashboard({
     setActiveBucketId(bucketId);
     setActiveFolderId('root');
     if (searchScope === 'all') setSearchScope('current');
-    if (!filesByBucket[bucketId]) {
-      void loadBucketContents(bucketId);
-    }
   };
 
   const handleCreateBucket = async (data: {
@@ -380,23 +442,19 @@ export function BucketDashboard({
     storageClass: StorageClassType;
     region: string;
   }) => {
+    if (!isAdmin) return;
     const created = await createBucket({ uid: user.uid, ...data });
-    setBuckets((prev) => [...prev, created]);
-    setFoldersByBucket((prev) => ({ ...prev, [created.id]: [] }));
-    setFilesByBucket((prev) => ({ ...prev, [created.id]: [] }));
     setActiveBucketId(created.id);
     setActiveFolderId('root');
-    pushToast('success', `Bucket "${created.name}" berhasil dibuat.`);
+    pushToast('success', `Bucket "${created.name}" berhasil dibuat & langsung tayang ke Pengguna.`);
   };
 
   const handleRestoreDefaults = async () => {
+    if (!isAdmin) return;
     setRestoringDefaults(true);
     try {
       const count = await restoreMissingDefaultBuckets(user.uid, buckets);
       if (count > 0) {
-        const refreshed = await listUserBuckets(user.uid);
-        setBuckets(refreshed);
-        await loadAllBucketsData(refreshed);
         pushToast('success', `${count} bucket default berhasil dipulihkan.`);
       }
     } catch (err) {
@@ -407,7 +465,7 @@ export function BucketDashboard({
   };
 
   const handleCreateFolder = async (folderName: string) => {
-    if (!activeBucket) return;
+    if (!isAdmin || !activeBucket) return;
     const duplicate = currentBucketFolders.some(
       (f) => f.parentId === activeFolderId && f.name.toLowerCase() === folderName.toLowerCase()
     );
@@ -422,17 +480,21 @@ export function BucketDashboard({
       parentPath: activeFolderPath,
       name: folderName,
     });
-
-    setFoldersByBucket((prev) => ({
-      ...prev,
-      [activeBucket.id]: [...(prev[activeBucket.id] || []), created].sort((a, b) =>
-        a.name.localeCompare(b.name)
-      ),
-    }));
     pushToast('success', `Folder "${created.name}" berhasil dibuat.`);
   };
 
+  const handleRenameFile = async (file: StorageFile, newName: string) => {
+    if (!isAdmin) return;
+    await renameFile({
+      bucketId: file.bucketId,
+      fileId: file.id,
+      newName,
+    });
+    pushToast('success', `Dokumen berhasil diubah nama menjadi "${newName}".`);
+  };
+
   const handleUploadFiles = async (fileList: FileList | File[]) => {
+    if (!isAdmin) return;
     if (!activeBucket) {
       pushToast('error', 'Pilih atau buat bucket terlebih dahulu sebelum mengunggah file.');
       return;
@@ -464,9 +526,9 @@ export function BucketDashboard({
       setUploadCurrentName(file.name);
       setUploadPercent(0);
       try {
-        const metadata = await uploadAndSaveFile({
+        await uploadAndSaveFile({
           uid: user.uid,
-          uploaderName: userProfile.displayName || user.email || 'Pengguna',
+          uploaderName: userProfile.displayName || user.email || 'Admin',
           bucketId: activeBucket.id,
           bucketName: activeBucket.name,
           folderId: activeFolderId,
@@ -474,11 +536,6 @@ export function BucketDashboard({
           file,
           onProgress: (pct) => setUploadPercent(pct),
         });
-
-        setFilesByBucket((prev) => ({
-          ...prev,
-          [activeBucket.id]: [metadata, ...(prev[activeBucket.id] || [])],
-        }));
         successCount++;
       } catch (err) {
         pushToast(
@@ -493,7 +550,7 @@ export function BucketDashboard({
     setUploadPercent(0);
 
     if (successCount > 0) {
-      pushToast('success', `${successCount} file berhasil disimpan ke ${activeBucket.name}.`);
+      pushToast('success', `${successCount} file tersimpan & langsung tersinkron ke Pengguna.`);
     }
   };
 
@@ -530,17 +587,13 @@ export function BucketDashboard({
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
+    if (!isAdmin || !deleteTarget) return;
     setDeleting(true);
 
     try {
       if (deleteTarget.kind === 'file') {
         const target = deleteTarget.file;
         await deleteSingleFile(target);
-        setFilesByBucket((prev) => ({
-          ...prev,
-          [target.bucketId]: (prev[target.bucketId] || []).filter((f) => f.id !== target.id),
-        }));
         if (previewFile?.id === target.id) setPreviewFile(null);
         pushToast('success', `File "${target.name}" telah dihapus.`);
       } else if (deleteTarget.kind === 'folder') {
@@ -553,7 +606,6 @@ export function BucketDashboard({
           allFolders: currentBucketFolders,
           allFiles: currentBucketFiles,
         });
-        await loadBucketContents(activeBucket.id);
         if (activeFolderId === folder.id) {
           setActiveFolderId(folder.parentId);
         }
@@ -561,22 +613,6 @@ export function BucketDashboard({
       } else if (deleteTarget.kind === 'bucket') {
         const bucket = deleteTarget.bucket;
         await deleteBucketCascade(user.uid, bucket);
-        const remaining = buckets.filter((b) => b.id !== bucket.id);
-        setBuckets(remaining);
-        setFoldersByBucket((prev) => {
-          const copy = { ...prev };
-          delete copy[bucket.id];
-          return copy;
-        });
-        setFilesByBucket((prev) => {
-          const copy = { ...prev };
-          delete copy[bucket.id];
-          return copy;
-        });
-        if (activeBucketId === bucket.id) {
-          setActiveBucketId(remaining[0]?.id || null);
-          setActiveFolderId('root');
-        }
         pushToast('success', `Bucket "${bucket.name}" dan seluruh datanya telah dihapus.`);
       }
       setDeleteTarget(null);
@@ -588,18 +624,21 @@ export function BucketDashboard({
   };
 
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!isAdmin) return;
     e.preventDefault();
     e.stopPropagation();
     if (!isDraggingOver) setIsDraggingOver(true);
   };
 
   const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!isAdmin) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDraggingOver(false);
   };
 
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!isAdmin) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDraggingOver(false);
@@ -617,50 +656,73 @@ export function BucketDashboard({
   const ActiveBucketIcon = activeBucket ? getCategoryIcon(activeBucket.category) : FolderKanban;
 
   return (
-    <div className="min-h-screen flex bg-[#F4F6FA] dark:bg-[#05070E] text-slate-900 dark:text-slate-100 relative">
-      {/* Subtle deep space starfield in dark mode */}
+    <div className="min-h-screen flex bg-[#F4F6FA] dark:bg-[#05070E] text-slate-900 dark:text-slate-100 relative overflow-x-hidden">
       <div aria-hidden="true" className="pointer-events-none fixed inset-0 dark:space-starfield opacity-70" />
 
-      <div className="relative z-10 flex w-full min-h-screen">
-        <Sidebar
-          buckets={buckets}
-          activeBucketId={activeBucketId}
-          fileCountByBucket={fileCountByBucket}
-          bytesByBucket={bytesByBucket}
-          totalBytes={totalStats.totalBytes}
-          missingDefaultCount={missingDefaultCount}
-          mobileOpen={mobileSidebarOpen}
-          onCloseMobile={() => setMobileSidebarOpen(false)}
-          onSelectBucket={handleSelectBucket}
-          onOpenCreateBucket={() => setCreateBucketOpen(true)}
-          onRequestDeleteBucket={(bucket) => setDeleteTarget({ kind: 'bucket', bucket })}
-          onRestoreDefaults={handleRestoreDefaults}
-          restoringDefaults={restoringDefaults}
-          onOpenInfraModal={() => setInfraModalOpen(true)}
-          onOpenSpaceModal={() => setSpaceModalOpen(true)}
-          onOpenProfileModal={() => setProfileModalOpen(true)}
-          userProfile={userProfile}
-          onSignOut={onSignOut}
-        />
+      <div className="relative z-10 flex w-full min-h-screen min-w-0">
+        {/* Admin-only Sidebar Command Deck */}
+        {isAdmin && (
+          <Sidebar
+            buckets={buckets}
+            activeBucketId={activeBucketId}
+            fileCountByBucket={fileCountByBucket}
+            bytesByBucket={bytesByBucket}
+            totalBytes={totalStats.totalBytes}
+            missingDefaultCount={missingDefaultCount}
+            mobileOpen={mobileSidebarOpen}
+            onCloseMobile={() => setMobileSidebarOpen(false)}
+            onSelectBucket={handleSelectBucket}
+            onOpenCreateBucket={() => setCreateBucketOpen(true)}
+            onRequestDeleteBucket={(bucket) => setDeleteTarget({ kind: 'bucket', bucket })}
+            onRestoreDefaults={handleRestoreDefaults}
+            restoringDefaults={restoringDefaults}
+            onOpenAdminUsers={() => setAdminUsersOpen(true)}
+            onOpenInfraModal={() => setInfraModalOpen(true)}
+            onOpenSpaceModal={() => setSpaceModalOpen(true)}
+            onOpenProfileModal={() => setProfileModalOpen(true)}
+            userProfile={userProfile}
+            onSignOut={onSignOut}
+          />
+        )}
 
         <div className="flex-1 min-w-0 flex flex-col">
-          {/* Top Bar */}
-          <header className="sticky top-0 z-30 h-16 px-3 sm:px-6 bg-white/85 dark:bg-[#070B14]/85 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/90 flex items-center justify-between gap-2 sm:gap-6">
+          {/* Distinct Role-Aware Top Bar */}
+          <header className="sticky top-0 z-30 h-16 px-3 sm:px-6 bg-white/90 dark:bg-[#070B14]/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/90 flex items-center justify-between gap-2 sm:gap-4">
             <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-              <button
-                type="button"
-                onClick={() => setMobileSidebarOpen(true)}
-                aria-label="Buka daftar bucket"
-                className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
-              >
-                <Menu className="w-4 h-4" />
-              </button>
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => setMobileSidebarOpen(true)}
+                  aria-label="Buka panel navigasi admin"
+                  className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                >
+                  <Menu className="w-4 h-4" />
+                </button>
+              ) : (
+                <div className="flex items-center gap-2.5 shrink-0 pr-1 sm:pr-2 border-r border-slate-200 dark:border-slate-800">
+                  <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/40 text-cyan-600 dark:text-cyan-300 flex items-center justify-center shrink-0">
+                    <Orbit className="w-4 h-4" />
+                  </div>
+                  <div className="hidden sm:block leading-tight">
+                    <span className="block font-display text-sm font-semibold text-slate-900 dark:text-white">
+                      Portal Dokumen
+                    </span>
+                    <span className="block text-[10px] font-mono uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
+                      Read-Only · Real-Time
+                    </span>
+                  </div>
+                </div>
+              )}
 
               <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-sm min-w-0 overflow-hidden">
                 <button
                   type="button"
                   onClick={() => setActiveFolderId('root')}
-                  className="font-mono font-semibold text-slate-900 dark:text-cyan-300 hover:text-cyan-600 dark:hover:text-cyan-200 truncate max-w-[130px] sm:max-w-xs transition-colors"
+                  className={`font-mono font-semibold truncate max-w-[125px] sm:max-w-xs transition-colors ${
+                    isAdmin
+                      ? 'text-slate-900 dark:text-amber-300 hover:text-amber-600 dark:hover:text-amber-200'
+                      : 'text-slate-900 dark:text-cyan-300 hover:text-cyan-600 dark:hover:text-cyan-200'
+                  }`}
                 >
                   {activeBucket ? activeBucket.name : 'Pilih Bucket'}
                 </button>
@@ -670,7 +732,7 @@ export function BucketDashboard({
                     <button
                       type="button"
                       onClick={() => setActiveFolderId(folder.id)}
-                      className="text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white truncate max-w-[140px] transition-colors"
+                      className="text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white truncate max-w-[110px] sm:max-w-[160px] transition-colors"
                     >
                       {folder.name}
                     </button>
@@ -679,7 +741,25 @@ export function BucketDashboard({
               </nav>
             </div>
 
-            <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+              {!isAdmin && (
+                <span className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-cyan-700 dark:text-cyan-300 bg-cyan-50 dark:bg-cyan-500/10 border border-cyan-200 dark:border-cyan-500/30 rounded-lg whitespace-nowrap">
+                  <Radio className="w-3 h-3" />
+                  <span>Sinkron Real-Time</span>
+                </span>
+              )}
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setAdminUsersOpen(true)}
+                  className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-500/35 bg-amber-50/70 dark:bg-amber-500/10 hover:bg-amber-100 dark:hover:bg-amber-500/20 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <UserCog className="w-3.5 h-3.5" />
+                  <span>Kelola Akun</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setSpaceModalOpen(true)}
@@ -689,14 +769,16 @@ export function BucketDashboard({
                 <span>Jelajah 3D</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => setInfraModalOpen(true)}
-                className="hidden xl:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <Server className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
-                <span>Firebase & Vercel</span>
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setInfraModalOpen(true)}
+                  className="hidden xl:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <Server className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                  <span>Firebase & Vercel</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -707,74 +789,104 @@ export function BucketDashboard({
                 {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
               </button>
 
-              <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-slate-200 dark:border-slate-800">
+              {/* Profile & Sign Out (responsive on mobile & desktop) */}
+              <div className="flex items-center gap-1.5 sm:gap-2 pl-1.5 sm:pl-2 border-l border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setProfileModalOpen(true)}
                   title={`${userProfile.displayName} (${userProfile.email})`}
-                  className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors"
+                  className="flex items-center gap-2 px-1.5 sm:px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors"
                 >
-                  <span className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-[#0B101D] border border-slate-200 dark:border-slate-800 flex items-center justify-center text-xs font-semibold text-slate-800 dark:text-cyan-300">
+                  <span
+                    className={`w-8 h-8 rounded-lg border flex items-center justify-center text-xs font-semibold ${
+                      isAdmin
+                        ? 'bg-amber-50 dark:bg-amber-500/15 border-amber-200 dark:border-amber-500/40 text-amber-700 dark:text-amber-300'
+                        : 'bg-cyan-50 dark:bg-cyan-500/15 border-cyan-200 dark:border-cyan-500/40 text-cyan-700 dark:text-cyan-300'
+                    }`}
+                  >
                     {userInitials}
                   </span>
                   <span className="hidden md:block text-left leading-tight">
                     <span className="block text-xs font-semibold text-slate-900 dark:text-white max-w-[115px] truncate">
                       {userProfile.displayName}
                     </span>
-                    <span className="block text-[11px] font-mono text-cyan-700 dark:text-cyan-400">
-                      Ruang Pribadi
+                    <span
+                      className={`block text-[11px] font-mono ${
+                        isAdmin ? 'text-amber-600 dark:text-amber-400' : 'text-cyan-700 dark:text-cyan-400'
+                      }`}
+                    >
+                      {isAdmin ? 'Administrator' : 'Pengguna'}
                     </span>
                   </span>
                 </button>
                 <button
                   type="button"
-                  onClick={onSignOut}
+                  onClick={() => void onSignOut()}
                   title="Keluar akun"
-                  className="p-2 rounded-lg text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  aria-label="Keluar akun"
+                  className={`${isAdmin ? 'hidden sm:inline-flex' : 'inline-flex'} p-2 rounded-lg text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors`}
                 >
                   <LogOut className="w-4 h-4" />
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={!activeBucket || uploadingCount > 0}
-                className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs font-semibold text-slate-950 bg-cyan-400 hover:bg-cyan-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Unggah File</span>
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={!activeBucket || uploadingCount > 0}
+                  className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Unggah</span>
+                </button>
+              )}
             </div>
           </header>
 
-          <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1380px] w-full mx-auto space-y-6">
-            {/* Live 3D Outer Space & Bucket Telemetry Hero Banner */}
+          <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1380px] w-full mx-auto space-y-5 sm:space-y-6">
+            {/* Hero 3D Space Banner - Visually Tailored for Admin vs Pengguna */}
             {activeBucket ? (
-              <section className="relative overflow-hidden rounded-2xl border border-slate-800/90 bg-[#040711] text-white p-5 sm:p-8">
+              <section
+                className={`relative overflow-hidden rounded-2xl border bg-[#040711] text-white p-5 sm:p-8 ${
+                  isAdmin ? 'border-amber-500/40' : 'border-cyan-500/35'
+                }`}
+              >
                 <div aria-hidden="true" className="pointer-events-none absolute inset-0">
                   <SpaceScene3D variant="banner" interactive={false} />
                 </div>
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#040711]/95 via-[#060B18]/72 to-[#040711]/60"
+                  className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#040711]/95 via-[#060B18]/75 to-[#040711]/60"
                 />
 
                 <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
                   <div className="flex items-start gap-4 sm:gap-5 min-w-0">
-                    <div className="w-14 h-14 rounded-2xl bg-cyan-500/12 border border-cyan-400/35 flex items-center justify-center text-cyan-300 shrink-0">
-                      <ActiveBucketIcon className="w-7 h-7" />
+                    <div
+                      className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl border flex items-center justify-center shrink-0 ${
+                        isAdmin
+                          ? 'bg-amber-500/15 border-amber-400/45 text-amber-300'
+                          : 'bg-cyan-500/15 border-cyan-400/45 text-cyan-300'
+                      }`}
+                    >
+                      <ActiveBucketIcon className="w-6 h-6 sm:w-7 sm:h-7" />
                     </div>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-300 mb-1.5">
+                        {isAdmin ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/40 text-amber-300 font-semibold">
+                            <Shield className="w-3 h-3" />
+                            ADMIN COMMAND
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 font-semibold">
+                            <Lock className="w-3 h-3" />
+                            READ-ONLY & UNDUH
+                          </span>
+                        )}
                         <span className="text-cyan-300">{activeBucket.region}</span>
                         <span aria-hidden="true">·</span>
                         <span className="text-amber-300">{activeBucket.storageClass}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 text-slate-200">
-                          <Lock className="w-3 h-3 text-amber-400" />
-                          Privat Akun
-                        </span>
                       </div>
                       <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-white truncate">
                         {activeBucket.name}
@@ -787,27 +899,27 @@ export function BucketDashboard({
 
                   <div className="grid grid-cols-3 gap-3 sm:gap-7 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-800 pt-4 lg:pt-0 lg:pl-7">
                     <div>
-                      <p className="text-[11px] font-mono uppercase tracking-wider text-slate-400">Terpakai</p>
-                      <p className="font-mono text-lg sm:text-xl font-semibold text-cyan-300 mt-1 tabular-nums">
+                      <p className="text-[11px] font-mono uppercase tracking-wider text-slate-400">Ukuran</p>
+                      <p className="font-mono text-base sm:text-xl font-semibold text-cyan-300 mt-1 tabular-nums">
                         {formatBytes(totalStats.activeBytes)}
                       </p>
                     </div>
                     <div>
                       <p className="text-[11px] font-mono uppercase tracking-wider text-slate-400">Dokumen</p>
-                      <p className="font-mono text-lg sm:text-xl font-semibold text-white mt-1 tabular-nums">
+                      <p className="font-mono text-base sm:text-xl font-semibold text-white mt-1 tabular-nums">
                         {totalStats.activeFileCount}
                       </p>
                     </div>
                     <div>
                       <p className="text-[11px] font-mono uppercase tracking-wider text-slate-400">Folder</p>
-                      <p className="font-mono text-lg sm:text-xl font-semibold text-amber-300 mt-1 tabular-nums">
+                      <p className="font-mono text-base sm:text-xl font-semibold text-amber-300 mt-1 tabular-nums">
                         {totalStats.currentFolderCount}
                       </p>
                     </div>
                   </div>
                 </div>
 
-                {/* Storage Composition Bar & Actions */}
+                {/* Storage Composition Bar & Role-Specific Actions */}
                 <div className="relative z-10 mt-6 pt-5 border-t border-slate-800/90 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="flex-1 space-y-2">
                     <div className="h-1.5 w-full rounded-full bg-slate-800/90 overflow-hidden flex">
@@ -851,85 +963,115 @@ export function BucketDashboard({
                       <Rocket className="w-3.5 h-3.5 text-amber-400" />
                       Mode 3D Orbit
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setCreateFolderOpen(true)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-white/10 hover:bg-white/15 border border-slate-700 rounded-lg transition-colors whitespace-nowrap"
-                    >
-                      <FolderPlus className="w-3.5 h-3.5 text-amber-400" />
-                      Buat Folder
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      disabled={uploadingCount > 0}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-950 bg-cyan-400 hover:bg-cyan-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      Unggah Dokumen
-                    </button>
+
+                    {isAdmin ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setCreateFolderOpen(true)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-white/10 hover:bg-white/15 border border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5 text-amber-400" />
+                          Buat Folder
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          disabled={uploadingCount > 0}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          Unggah Dokumen
+                        </button>
+                      </>
+                    ) : (
+                      <div className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-mono text-cyan-200 bg-cyan-500/10 border border-cyan-500/30 rounded-lg">
+                        <Radio className="w-3.5 h-3.5 text-cyan-300" />
+                        <span>Terbarui Otomatis oleh Admin</span>
+                      </div>
+                    )}
                   </div>
                 </div>
               </section>
             ) : (
               <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B101D] p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                  <h1 className="font-display text-2xl font-semibold text-slate-900 dark:text-white">
-                    Workspace Penyimpanan
+                  <h1 className="font-display text-xl sm:text-2xl font-semibold text-slate-900 dark:text-white">
+                    {isAdmin ? 'Workspace Admin Penyimpanan' : 'Portal Dokumen Pengguna'}
                   </h1>
                   <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                    Pilih atau buat bucket baru untuk mulai mengelola arsip pribadi Anda.
+                    {isAdmin
+                      ? 'Buat bucket baru atau pulihkan 5 bucket default untuk mulai mengelola dokumen.'
+                      : 'Menunggu Admin menambahkan bucket dan dokumen ke dalam ruang proyek.'}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setCreateBucketOpen(true)}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-slate-950 bg-cyan-400 rounded-lg"
-                >
-                  <Plus className="w-4 h-4" />
-                  Buat Bucket
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setCreateBucketOpen(true)}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg self-start sm:self-auto"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Buat Bucket
+                  </button>
+                )}
               </section>
             )}
 
-            {/* Quick Institutional Sector Switcher Strip */}
+            {/* Bucket Selector Cards (Primary navigation for Pengguna, quick switcher for Admin) */}
             {buckets.length > 0 && (
-              <section aria-label="Akses Cepat Bucket" className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                {buckets.slice(0, 5).map((b) => {
-                  const Icon = getCategoryIcon(b.category);
-                  const selected = b.id === activeBucketId;
-                  return (
-                    <button
-                      key={b.id}
-                      type="button"
-                      onClick={() => handleSelectBucket(b.id)}
-                      className={`text-left rounded-xl p-3.5 border transition-colors ${
-                        selected
-                          ? 'bg-white dark:bg-[#0F172A] border-cyan-500 dark:border-cyan-400/70'
-                          : 'bg-white dark:bg-[#0B101D] border-slate-200 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-2">
-                        <Icon
-                          className={`w-4 h-4 ${
-                            selected
-                              ? 'text-cyan-600 dark:text-cyan-400'
-                              : 'text-slate-400 dark:text-slate-500'
-                          }`}
-                        />
-                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                          {fileCountByBucket[b.id] ?? 0} file
-                        </span>
-                      </div>
-                      <p className="font-mono text-xs font-semibold text-slate-900 dark:text-white truncate">
-                        {b.name}
-                      </p>
-                      <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                        {formatBytes(bytesByBucket[b.id] ?? 0)}
-                      </p>
-                    </button>
-                  );
-                })}
+              <section aria-label="Daftar Sektor Bucket" className="space-y-2.5">
+                {!isAdmin && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-sm font-semibold text-slate-700 dark:text-slate-300">
+                      Pilih Sektor Bucket ({buckets.length})
+                    </h2>
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      Total {totalStats.totalFiles} file · {formatBytes(totalStats.totalBytes)}
+                    </span>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                  {(isAdmin ? buckets.slice(0, 5) : buckets).map((b) => {
+                    const Icon = getCategoryIcon(b.category);
+                    const selected = b.id === activeBucketId;
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => handleSelectBucket(b.id)}
+                        className={`text-left rounded-xl p-3.5 border transition-colors ${
+                          selected
+                            ? isAdmin
+                              ? 'bg-white dark:bg-[#0F172A] border-amber-500 dark:border-amber-400/75'
+                              : 'bg-white dark:bg-[#0F172A] border-cyan-500 dark:border-cyan-400/75'
+                            : 'bg-white dark:bg-[#0B101D] border-slate-200 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-2">
+                          <Icon
+                            className={`w-4 h-4 ${
+                              selected
+                                ? isAdmin
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-cyan-600 dark:text-cyan-400'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                          />
+                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            {fileCountByBucket[b.id] ?? 0} file
+                          </span>
+                        </div>
+                        <p className="font-mono text-xs font-semibold text-slate-900 dark:text-white truncate">
+                          {b.name}
+                        </p>
+                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                          {formatBytes(bytesByBucket[b.id] ?? 0)}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
               </section>
             )}
 
@@ -983,14 +1125,14 @@ export function BucketDashboard({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2.5">
                 <div className="inline-flex flex-wrap items-center p-1 bg-slate-200/70 dark:bg-[#0B101D] border border-slate-200 dark:border-slate-800 rounded-xl">
                   {(['all', 'pdf', 'docx', 'xlsx', 'jpg'] as TypeFilter[]).map((fmt) => (
                     <button
                       key={fmt}
                       type="button"
                       onClick={() => setTypeFilter(fmt)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
                         typeFilter === fmt
                           ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-cyan-300'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -1030,63 +1172,67 @@ export function BucketDashboard({
               </div>
             </section>
 
-            {/* Orbital Drag-and-Drop Vault Zone */}
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              accept=".pdf,.docx,.xlsx,.jpg,.jpeg,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,image/jpeg"
-              onChange={(e) => {
-                if (e.target.files) {
-                  void handleUploadFiles(e.target.files);
-                  e.target.value = '';
-                }
-              }}
-              className="hidden"
-            />
+            {/* Admin-Only Orbital Drag-and-Drop Vault Zone */}
+            {isAdmin && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept=".pdf,.docx,.xlsx,.jpg,.jpeg,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,image/jpeg"
+                  onChange={(e) => {
+                    if (e.target.files) {
+                      void handleUploadFiles(e.target.files);
+                      e.target.value = '';
+                    }
+                  }}
+                  className="hidden"
+                />
 
-            <div
-              onDragOver={onDragOver}
-              onDragLeave={onDragLeave}
-              onDrop={onDrop}
-              className={`rounded-2xl border border-dashed transition-colors px-4 sm:px-6 py-4 sm:py-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ${
-                isDraggingOver
-                  ? 'border-cyan-400 bg-cyan-50/70 dark:bg-cyan-500/10'
-                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B101D] hover:border-cyan-500/60'
-              }`}
-            >
-              <div className="flex items-center gap-3.5 sm:gap-4 min-w-0 w-full sm:w-auto">
-                <div className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-cyan-500/10 border border-slate-200 dark:border-cyan-500/30 flex items-center justify-center text-cyan-600 dark:text-cyan-300 shrink-0">
-                  {uploadingCount > 0 ? (
-                    <Loader2 className="w-5 h-5 animate-spin" />
-                  ) : (
-                    <Upload className="w-5 h-5" />
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                    {uploadingCount > 0
-                      ? `Mengunggah ${uploadCurrentName} (${uploadPercent}%)...`
-                      : `Seret dan lepas dokumen ke ${activeBucket?.name || 'bucket'}${activeFolderPath ? `/${activeFolderPath}` : ''}`}
-                  </p>
-                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                    PDF · DOCX · XLSX · JPG · Maksimal 50 MB · Firebase Storage
-                  </p>
-                </div>
-              </div>
+                <div
+                  onDragOver={onDragOver}
+                  onDragLeave={onDragLeave}
+                  onDrop={onDrop}
+                  className={`rounded-2xl border border-dashed transition-colors px-4 sm:px-6 py-4 sm:py-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ${
+                    isDraggingOver
+                      ? 'border-amber-400 bg-amber-50/70 dark:bg-amber-500/10'
+                      : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B101D] hover:border-amber-500/60'
+                  }`}
+                >
+                  <div className="flex items-center gap-3.5 sm:gap-4 min-w-0 w-full sm:w-auto">
+                    <div className="w-11 h-11 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-300 shrink-0">
+                      {uploadingCount > 0 ? (
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                      ) : (
+                        <Upload className="w-5 h-5" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        {uploadingCount > 0
+                          ? `Mengunggah ${uploadCurrentName} (${uploadPercent}%)...`
+                          : `Seret dan lepas dokumen ke ${activeBucket?.name || 'bucket'}${activeFolderPath ? `/${activeFolderPath}` : ''}`}
+                      </p>
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                        PDF · DOCX · XLSX · JPG · Maksimal 50 MB · Langsung tersinkron ke Pengguna
+                      </p>
+                    </div>
+                  </div>
 
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={!activeBucket || uploadingCount > 0}
-                className="w-full sm:w-auto px-4 py-2.5 text-xs font-semibold text-slate-800 dark:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap shrink-0 text-center"
-              >
-                Pilih File dari Perangkat
-              </button>
-            </div>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={!activeBucket || uploadingCount > 0}
+                    className="w-full sm:w-auto px-4 py-2.5 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap shrink-0 text-center"
+                  >
+                    Pilih File dari Perangkat
+                  </button>
+                </div>
+              </>
+            )}
 
             {/* Folders Grid */}
-            {!loadingBuckets && !loadingContents && activeBucket && visibleFolders.length > 0 && (
+            {!loadingBuckets && activeBucket && visibleFolders.length > 0 && (
               <section className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="font-display text-sm font-semibold text-slate-700 dark:text-slate-300">
@@ -1117,14 +1263,16 @@ export function BucketDashboard({
                         </div>
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTarget({ kind: 'folder', folder })}
-                        aria-label={`Hapus folder ${folder.name}`}
-                        className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget({ kind: 'folder', folder })}
+                          aria-label={`Hapus folder ${folder.name}`}
+                          className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1133,7 +1281,7 @@ export function BucketDashboard({
 
             {/* Files Explorer Section */}
             <section className="bg-white dark:bg-[#0B101D] border border-slate-200 dark:border-slate-800/90 rounded-2xl overflow-hidden">
-              {loadingBuckets || loadingContents ? (
+              {loadingBuckets ? (
                 <div className="p-6 space-y-3">
                   {[1, 2, 3, 4].map((row) => (
                     <div
@@ -1148,15 +1296,19 @@ export function BucketDashboard({
                     Belum Ada Bucket Aktif
                   </h2>
                   <p className="text-sm text-slate-500 dark:text-slate-400 mb-6">
-                    Buat bucket baru atau pulihkan 5 bucket default dari panel samping.
+                    {isAdmin
+                      ? 'Buat bucket baru atau pulihkan 5 bucket default dari panel samping.'
+                      : 'Admin belum menambahkan sektor bucket ke dalam proyek ini.'}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setCreateBucketOpen(true)}
-                    className="px-4 py-2 text-sm font-semibold text-slate-950 bg-cyan-400 hover:bg-cyan-300 rounded-lg"
-                  >
-                    Buat Bucket Baru
-                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setCreateBucketOpen(true)}
+                      className="px-4 py-2 text-sm font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg"
+                    >
+                      Buat Bucket Baru
+                    </button>
+                  )}
                 </div>
               ) : visibleFiles.length === 0 ? (
                 <div className="py-16 px-6 text-center">
@@ -1173,9 +1325,11 @@ export function BucketDashboard({
                   <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mb-6">
                     {searchQuery
                       ? 'Coba ubah kata kunci pencarian atau alihkan ke cakupan Semua Bucket.'
-                      : 'Unggah dokumen PDF, DOCX, XLSX, atau JPG ke area unggah di atas untuk menyimpannya di Firebase Storage.'}
+                      : isAdmin
+                        ? 'Unggah dokumen PDF, DOCX, XLSX, atau JPG ke area unggah di atas untuk langsung dibagikan ke Pengguna.'
+                        : 'Belum ada dokumen yang diunggah Admin ke direktori ini. Dokumen baru akan muncul otomatis secara real-time.'}
                   </p>
-                  {!searchQuery && (
+                  {!searchQuery && isAdmin && (
                     <div className="flex flex-wrap items-center justify-center gap-3">
                       <button
                         type="button"
@@ -1188,7 +1342,7 @@ export function BucketDashboard({
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-cyan-400 hover:bg-cyan-300 rounded-lg"
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg"
                       >
                         <Upload className="w-3.5 h-3.5" />
                         Unggah Dokumen Pertama
@@ -1198,7 +1352,7 @@ export function BucketDashboard({
                 </div>
               ) : viewMode === 'table' ? (
                 <>
-                  {/* Mobile stacked cards */}
+                  {/* Mobile stacked cards (375px - 767px) */}
                   <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800/80">
                     {visibleFiles.map((file) => (
                       <div key={file.id} className="p-4 space-y-3">
@@ -1221,45 +1375,64 @@ export function BucketDashboard({
                           </div>
                         </button>
 
-                        <div className="flex items-center justify-between gap-2 pt-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                           <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
                             {file.extension.toUpperCase()} · {formatBytes(file.sizeBytes)} · {formatDateId(file.createdAtMs)}
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
+                          <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
                               onClick={() => setPreviewFile(file)}
                               title="Pratinjau"
                               aria-label={`Pratinjau ${file.name}`}
-                              className="p-2 text-slate-500 hover:text-cyan-600 dark:hover:text-cyan-300 rounded-lg bg-slate-100/70 dark:bg-slate-800/70 transition-colors"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-cyan-700 dark:text-cyan-300 rounded-lg bg-cyan-50 dark:bg-cyan-500/10 border border-cyan-200 dark:border-cyan-500/30 transition-colors"
                             >
-                              <Eye className="w-4 h-4" />
+                              <Eye className="w-3.5 h-3.5" />
+                              {!isAdmin && <span>Baca</span>}
                             </button>
                             <button
                               type="button"
                               onClick={() => void handleDownloadFile(file)}
                               title="Unduh"
                               aria-label={`Unduh ${file.name}`}
-                              className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-white rounded-lg bg-slate-100/70 dark:bg-slate-800/70 transition-colors"
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                                isAdmin
+                                  ? 'text-slate-600 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/80'
+                                  : 'text-slate-950 bg-cyan-400 hover:bg-cyan-300'
+                              }`}
                             >
-                              <Download className="w-4 h-4" />
+                              <Download className="w-3.5 h-3.5" />
+                              {!isAdmin && <span>Unduh</span>}
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleteTarget({ kind: 'file', file })}
-                              title="Hapus"
-                              aria-label={`Hapus ${file.name}`}
-                              className="p-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg bg-slate-100/70 dark:bg-slate-800/70 transition-colors"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            {isAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setRenameTarget(file)}
+                                  title="Ubah Nama"
+                                  aria-label={`Ubah nama ${file.name}`}
+                                  className="p-2 text-slate-500 hover:text-amber-600 dark:hover:text-amber-300 rounded-lg bg-slate-100/70 dark:bg-slate-800/70 transition-colors"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteTarget({ kind: 'file', file })}
+                                  title="Hapus"
+                                  aria-label={`Hapus ${file.name}`}
+                                  className="p-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg bg-slate-100/70 dark:bg-slate-800/70 transition-colors"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
                     ))}
                   </div>
 
-                  {/* Desktop table */}
+                  {/* Desktop table (768px+) */}
                   <div className="hidden md:block overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
@@ -1291,7 +1464,7 @@ export function BucketDashboard({
                                     {file.name}
                                   </span>
                                   <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                                    {file.extension.toUpperCase()} · {file.storageProvider === 'firestore-vault' ? 'Firestore Vault' : 'Firebase Storage'}
+                                    {file.extension.toUpperCase()} · {file.uploaderName}
                                   </span>
                                 </div>
                               </button>
@@ -1307,34 +1480,57 @@ export function BucketDashboard({
                               {formatDateId(file.createdAtMs)}
                             </td>
                             <td className="py-3.5 px-5 text-right">
-                              <div className="inline-flex items-center gap-1">
+                              <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
                                   onClick={() => setPreviewFile(file)}
                                   title="Pratinjau"
                                   aria-label={`Pratinjau ${file.name}`}
-                                  className="p-2 text-slate-500 hover:text-cyan-600 dark:hover:text-cyan-300 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                  className={`inline-flex items-center gap-1.5 rounded-lg transition-colors ${
+                                    isAdmin
+                                      ? 'p-2 text-slate-500 hover:text-cyan-600 dark:hover:text-cyan-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                      : 'px-2.5 py-1.5 text-xs font-medium text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-500/30 hover:bg-cyan-50 dark:hover:bg-cyan-500/10'
+                                  }`}
                                 >
-                                  <Eye className="w-4 h-4" />
+                                  <Eye className="w-3.5 h-3.5" />
+                                  {!isAdmin && <span>Pratinjau</span>}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => void handleDownloadFile(file)}
                                   title="Unduh"
                                   aria-label={`Unduh ${file.name}`}
-                                  className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-white rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                  className={`inline-flex items-center gap-1.5 rounded-lg transition-colors ${
+                                    isAdmin
+                                      ? 'p-2 text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
+                                      : 'px-3 py-1.5 text-xs font-semibold text-slate-950 bg-cyan-400 hover:bg-cyan-300'
+                                  }`}
                                 >
-                                  <Download className="w-4 h-4" />
+                                  <Download className="w-3.5 h-3.5" />
+                                  {!isAdmin && <span>Unduh</span>}
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setDeleteTarget({ kind: 'file', file })}
-                                  title="Hapus"
-                                  aria-label={`Hapus ${file.name}`}
-                                  className="p-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
+                                {isAdmin && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => setRenameTarget(file)}
+                                      title="Ubah Nama"
+                                      aria-label={`Ubah nama ${file.name}`}
+                                      className="p-2 text-slate-500 hover:text-amber-600 dark:hover:text-amber-300 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                    >
+                                      <Pencil className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDeleteTarget({ kind: 'file', file })}
+                                      title="Hapus"
+                                      aria-label={`Hapus ${file.name}`}
+                                      className="p-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -1344,7 +1540,7 @@ export function BucketDashboard({
                   </div>
                 </>
               ) : (
-                <div className="p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                <div className="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                   {visibleFiles.map((file) => (
                     <div
                       key={file.id}
@@ -1394,14 +1590,26 @@ export function BucketDashboard({
                           >
                             <Download className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget({ kind: 'file', file })}
-                            className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-md"
-                            aria-label={`Hapus ${file.name}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setRenameTarget(file)}
+                                className="p-1.5 text-slate-500 hover:text-amber-600 dark:hover:text-amber-300 rounded-md"
+                                aria-label={`Ubah nama ${file.name}`}
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget({ kind: 'file', file })}
+                                className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-md"
+                                aria-label={`Hapus ${file.name}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1413,20 +1621,63 @@ export function BucketDashboard({
         </div>
       </div>
 
-      {/* Modals */}
-      <CreateBucketModal
-        open={createBucketOpen}
-        onClose={() => setCreateBucketOpen(false)}
-        onSubmit={handleCreateBucket}
-      />
+      {/* Role-Gated Modals */}
+      {isAdmin && (
+        <>
+          <CreateBucketModal
+            open={createBucketOpen}
+            onClose={() => setCreateBucketOpen(false)}
+            onSubmit={handleCreateBucket}
+          />
 
-      <CreateFolderModal
-        open={createFolderOpen}
-        bucketName={activeBucket?.name || ''}
-        parentPath={activeFolderPath}
-        onClose={() => setCreateFolderOpen(false)}
-        onSubmit={handleCreateFolder}
-      />
+          <CreateFolderModal
+            open={createFolderOpen}
+            bucketName={activeBucket?.name || ''}
+            parentPath={activeFolderPath}
+            onClose={() => setCreateFolderOpen(false)}
+            onSubmit={handleCreateFolder}
+          />
+
+          <RenameFileModal
+            file={renameTarget}
+            onClose={() => setRenameTarget(null)}
+            onSubmit={handleRenameFile}
+          />
+
+          <AdminUsersModal
+            open={adminUsersOpen}
+            currentAdminUid={user.uid}
+            onClose={() => setAdminUsersOpen(false)}
+            onNotify={pushToast}
+          />
+
+          <InfraGuideModal open={infraModalOpen} onClose={() => setInfraModalOpen(false)} />
+
+          <ConfirmDeleteModal
+            open={Boolean(deleteTarget)}
+            title={
+              deleteTarget?.kind === 'bucket'
+                ? `Hapus Bucket "${deleteTarget.bucket.name}"?`
+                : deleteTarget?.kind === 'folder'
+                  ? `Hapus Folder "${deleteTarget.folder.name}"?`
+                  : deleteTarget?.kind === 'file'
+                    ? `Hapus File "${deleteTarget.file.name}"?`
+                    : ''
+            }
+            description={
+              deleteTarget?.kind === 'bucket'
+                ? 'Semua folder dan file di dalam bucket ini akan dihapus secara permanen dari Firebase Storage dan Firestore.'
+                : deleteTarget?.kind === 'folder'
+                  ? 'Seluruh sub-folder dan file di dalam folder ini akan dihapus secara permanen.'
+                  : 'File akan dihapus secara permanen dari Firebase Storage dan metadata Firestore.'
+            }
+            confirmLabel="Ya, Hapus Permanen"
+            loading={deleting}
+            onCancel={() => setDeleteTarget(null)}
+            onConfirm={() => void handleConfirmDelete()}
+          />
+        </>
+      )}
 
       <FilePreviewModal
         file={previewFile}
@@ -1434,15 +1685,7 @@ export function BucketDashboard({
         onDownload={handleDownloadFile}
       />
 
-      <InfraGuideModal
-        open={infraModalOpen}
-        onClose={() => setInfraModalOpen(false)}
-      />
-
-      <SpaceObservatoryModal
-        open={spaceModalOpen}
-        onClose={() => setSpaceModalOpen(false)}
-      />
+      <SpaceObservatoryModal open={spaceModalOpen} onClose={() => setSpaceModalOpen(false)} />
 
       <ProfileModal
         open={profileModalOpen}
@@ -1454,30 +1697,6 @@ export function BucketDashboard({
         }}
       />
 
-      <ConfirmDeleteModal
-        open={Boolean(deleteTarget)}
-        title={
-          deleteTarget?.kind === 'bucket'
-            ? `Hapus Bucket "${deleteTarget.bucket.name}"?`
-            : deleteTarget?.kind === 'folder'
-              ? `Hapus Folder "${deleteTarget.folder.name}"?`
-              : deleteTarget?.kind === 'file'
-                ? `Hapus File "${deleteTarget.file.name}"?`
-                : ''
-        }
-        description={
-          deleteTarget?.kind === 'bucket'
-            ? 'Semua folder dan file di dalam bucket ini akan dihapus secara permanen dari Firebase Storage dan Firestore.'
-            : deleteTarget?.kind === 'folder'
-              ? 'Seluruh sub-folder dan file di dalam folder ini akan dihapus secara permanen.'
-              : 'File akan dihapus secara permanen dari Firebase Storage dan metadata Firestore.'
-        }
-        confirmLabel="Ya, Hapus Permanen"
-        loading={deleting}
-        onCancel={() => setDeleteTarget(null)}
-        onConfirm={() => void handleConfirmDelete()}
-      />
-
       {/* Toast Stack */}
       {toasts.length > 0 && (
         <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 z-50 flex flex-col gap-2 sm:max-w-sm pointer-events-none">
@@ -1487,7 +1706,9 @@ export function BucketDashboard({
               className={`pointer-events-auto px-4 py-3 rounded-xl border text-sm flex items-center justify-between gap-3 ${
                 toast.tone === 'error'
                   ? 'bg-red-50 dark:bg-red-950/95 border-red-200 dark:border-red-900 text-red-800 dark:text-red-200'
-                  : 'bg-white dark:bg-[#0B101D] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                  : toast.tone === 'info'
+                    ? 'bg-cyan-50 dark:bg-[#071824]/95 border-cyan-200 dark:border-cyan-500/40 text-cyan-900 dark:text-cyan-100'
+                    : 'bg-white dark:bg-[#0B101D] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100'
               }`}
             >
               <span className="leading-snug">{toast.text}</span>
